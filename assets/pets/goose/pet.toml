@@ -1,0 +1,33 @@
+# DesktopPet pet settings.
+# Every setting is optional. Delete a line to use its default.
+# Save this file, then open Settings from the right-click menu and choose "Reload pets".
+
+# Name shown in the right-click menu. Default: the folder name.
+name = "Goose"
+
+# Which way the animal faces in walk.gif: "right" or "left".
+facing = "right"
+
+# Walking speed in pixels per second.
+speed = 70
+
+# Size multiplier. 2.0 doubles the size. Uses sharp (pixel art) scaling.
+scale = 1.0
+
+# Moves the pet down (positive) or up (negative), in pixels.
+# Empty space around the GIF is trimmed first, so 0 puts the feet on the taskbar.
+ground_offset = 0
+
+# Background removal, for GIFs without transparency:
+#   "auto"     remove the background only if the GIF has no transparent pixels
+#   "none"     never remove it
+#   "#RRGGBB"  always remove this color, for example "#FFFFFF" for white
+# Only background connected to the GIF's edges is removed, so the same color
+# inside the animal (eyes, outlines) stays.
+background = "auto"
+
+# How close a color must be to the background color to be removed (0-255).
+background_tolerance = 24
+
+# Pixels this transparent or more count as empty when trimming (0-255).
+alpha_threshold = 8

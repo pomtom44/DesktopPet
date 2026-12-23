@@ -1,0 +1,597 @@
+//! User choices that last between launches, stored in `settings.toml` next to the EXE.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+
+use crate::library;
+use crate::logfile;
+use crate::monitors::MonitorRef;
+use crate::pet::JumpMode;
+
+pub const SETTINGS_FILE: &str = "settings.toml";
+
+/// Allowed seconds between random turn rolls.
+const TURN_RANGE: std::ops::RangeInclusive<u64> = 1..=3600;
+
+/// Allowed hours between update checks (one hour to one week).
+const UPDATE_RANGE: std::ops::RangeInclusive<u64> = 1..=168;
+
+/// Where the pet appears when the app starts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StartSpot {
+    /// A random spot on the primary monitor (or the first allowed monitor).
+    #[default]
+    Primary,
+    /// Where the pet was when the app last closed.
+    Last,
+}
+
+impl StartSpot {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Primary => "primary",
+            Self::Last => "last",
+        }
+    }
+}
+
+/// Where the pet was when the app closed.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct LastSpot {
+    pub monitor: MonitorRef,
+    /// Pixels from the monitor's left edge to the pet's left edge.
+    pub x: i32,
+}
+
+/// Unknown keys are ignored, so older and newer versions can share the file.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(default)]
+#[allow(clippy::struct_excessive_bools, reason = "independent on/off settings")]
+pub struct Settings {
+    /// Folder name of the selected pet.
+    pub pet: Option<String>,
+    /// Switch to a random pet each time the pet turns around at random.
+    pub random: bool,
+    /// Jump height in pixels: every jump in static mode, the most in dynamic mode.
+    /// 0 turns jumping off. No upper limit.
+    pub jump_height: f32,
+    pub jump_mode: JumpMode,
+    /// Clicking the pet in mid-air jumps again from its current height.
+    pub double_jump: bool,
+    /// A thrown or dropped pet bounces when it lands.
+    pub bounce: bool,
+    /// Seconds between chances for a random turn: a random value in this range.
+    pub turn_min_secs: u64,
+    pub turn_max_secs: u64,
+    /// Check GitHub for new 2.x versions.
+    pub auto_update: bool,
+    /// Hours between automatic update checks.
+    pub update_hours: u64,
+    /// A version the user chose to skip. Automatic checks do not offer it again.
+    pub skipped_version: Option<String>,
+    /// Monitors the pet may not use.
+    pub disabled_monitors: Vec<MonitorRef>,
+    pub start: StartSpot,
+    /// Saved when the app closes, for `start = "last"`.
+    pub last_spot: Option<LastSpot>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            pet: None,
+            random: false,
+            jump_height: 20.0,
+            jump_mode: JumpMode::Static,
+            double_jump: true,
+            bounce: true,
+            turn_min_secs: 10,
+            turn_max_secs: 30,
+            auto_update: true,
+            update_hours: 4,
+            skipped_version: None,
+            disabled_monitors: Vec::new(),
+            start: StartSpot::Primary,
+            last_spot: None,
+        }
+    }
+}
+
+/// The Settings window's fields, as typed.
+#[allow(clippy::struct_excessive_bools, reason = "independent on/off settings")]
+pub struct FormInput<'a> {
+    /// Folder name of the chosen pet. Kept from the current settings when Random is chosen.
+    pub pet: Option<String>,
+    pub random: bool,
+    pub jump_height: &'a str,
+    pub jump_mode: JumpMode,
+    pub double_jump: bool,
+    pub bounce: bool,
+    pub turn_min_secs: &'a str,
+    pub turn_max_secs: &'a str,
+    pub auto_update: bool,
+    pub update_hours: &'a str,
+    /// Each connected monitor, and whether the pet may use it.
+    pub monitors: &'a [(MonitorRef, bool)],
+    pub start: StartSpot,
+}
+
+fn range_error<T: std::fmt::Display>(what: &str, range: &std::ops::RangeInclusive<T>) -> String {
+    format!(
+        "{what} must be a whole number from {} to {}.",
+        range.start(),
+        range.end()
+    )
+}
+
+impl Settings {
+    pub fn default_path() -> PathBuf {
+        library::exe_dir().join(SETTINGS_FILE)
+    }
+
+    /// Reads the settings. A missing file gives defaults. An unreadable file, or values out
+    /// of range, are logged and replaced with defaults.
+    pub fn load(path: &Path) -> Self {
+        let settings: Self = match fs::read_to_string(path) {
+            Ok(text) => toml::from_str(&text).unwrap_or_else(|e| {
+                logfile::write(&format!(
+                    "{}: {}; using default settings",
+                    path.display(),
+                    e.to_string().trim()
+                ));
+                Self::default()
+            }),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::default(),
+            Err(e) => {
+                logfile::write(&format!("{}: {e}; using default settings", path.display()));
+                Self::default()
+            }
+        };
+        let (settings, fixes) = settings.validated();
+        for fix in fixes {
+            logfile::write(&format!("{}: {fix}", path.display()));
+        }
+        settings
+    }
+
+    /// Builds settings from the Settings window's fields, keeping values the window does
+    /// not show from `self`. Numbers must be whole numbers within range; the error message
+    /// says what to fix.
+    pub fn with_form(&self, form: &FormInput) -> Result<Self, String> {
+        let jump: u32 = form
+            .jump_height
+            .trim()
+            .parse()
+            .map_err(|_| "Jump height must be a whole number, 0 or more.".to_string())?;
+        let jump = jump as f32;
+
+        let turn_error = || {
+            format!(
+                "Turn times must be whole numbers from {} to {} seconds, and the first must not be larger than the second.",
+                TURN_RANGE.start(),
+                TURN_RANGE.end()
+            )
+        };
+        let turn_min: u64 = form
+            .turn_min_secs
+            .trim()
+            .parse()
+            .map_err(|_| turn_error())?;
+        let turn_max: u64 = form
+            .turn_max_secs
+            .trim()
+            .parse()
+            .map_err(|_| turn_error())?;
+        if !TURN_RANGE.contains(&turn_min) || !TURN_RANGE.contains(&turn_max) || turn_min > turn_max
+        {
+            return Err(turn_error());
+        }
+
+        let update_error = || range_error("Hours between update checks", &UPDATE_RANGE);
+        let update_hours: u64 = form
+            .update_hours
+            .trim()
+            .parse()
+            .map_err(|_| update_error())?;
+        if !UPDATE_RANGE.contains(&update_hours) {
+            return Err(update_error());
+        }
+
+        if !form.monitors.is_empty() && !form.monitors.iter().any(|&(_, on)| on) {
+            return Err("Leave at least one monitor turned on.".into());
+        }
+        // Monitors turned off earlier but not connected now stay turned off.
+        let shown = |r: &MonitorRef| {
+            form.monitors.iter().any(|(m, _)| {
+                m.device == r.device
+                    || (m.left, m.top, m.width, m.height) == (r.left, r.top, r.width, r.height)
+            })
+        };
+        let mut disabled_monitors: Vec<MonitorRef> = self
+            .disabled_monitors
+            .iter()
+            .filter(|r| !shown(r))
+            .cloned()
+            .collect();
+        disabled_monitors.extend(
+            form.monitors
+                .iter()
+                .filter(|(_, on)| !on)
+                .map(|(m, _)| m.clone()),
+        );
+
+        Ok(Self {
+            pet: form.pet.clone(),
+            random: form.random,
+            jump_height: jump,
+            jump_mode: form.jump_mode,
+            double_jump: form.double_jump,
+            bounce: form.bounce,
+            turn_min_secs: turn_min,
+            turn_max_secs: turn_max,
+            auto_update: form.auto_update,
+            update_hours,
+            skipped_version: self.skipped_version.clone(),
+            disabled_monitors,
+            start: form.start,
+            last_spot: self.last_spot.clone(),
+        })
+    }
+
+    /// Replaces out-of-range values with defaults. Returns what was changed.
+    fn validated(mut self) -> (Self, Vec<String>) {
+        let defaults = Self::default();
+        let mut fixes = Vec::new();
+        if !(self.jump_height.is_finite() && self.jump_height >= 0.0) {
+            fixes.push(format!(
+                "jump_height must be 0 or more; using {}",
+                defaults.jump_height
+            ));
+            self.jump_height = defaults.jump_height;
+        }
+        let turns_ok = TURN_RANGE.contains(&self.turn_min_secs)
+            && TURN_RANGE.contains(&self.turn_max_secs)
+            && self.turn_min_secs <= self.turn_max_secs;
+        if !turns_ok {
+            fixes.push(format!(
+                "turn_min_secs and turn_max_secs must be between {} and {}, min not above max; using {} and {}",
+                TURN_RANGE.start(),
+                TURN_RANGE.end(),
+                defaults.turn_min_secs,
+                defaults.turn_max_secs
+            ));
+            self.turn_min_secs = defaults.turn_min_secs;
+            self.turn_max_secs = defaults.turn_max_secs;
+        }
+        if !UPDATE_RANGE.contains(&self.update_hours) {
+            fixes.push(format!(
+                "update_hours must be between {} and {}; using {}",
+                UPDATE_RANGE.start(),
+                UPDATE_RANGE.end(),
+                defaults.update_hours
+            ));
+            self.update_hours = defaults.update_hours;
+        }
+        (self, fixes)
+    }
+
+    /// The file text, with a comment for each setting.
+    fn to_text(&self) -> String {
+        let quoted = |value: &str| toml::Value::String(value.to_string()).to_string();
+        let pet = match &self.pet {
+            Some(id) => format!("pet = {}", quoted(id)),
+            None => "# pet = \"duck\"".to_string(),
+        };
+        let skipped = match &self.skipped_version {
+            Some(version) => format!("skipped_version = {}", quoted(version)),
+            None => "# skipped_version = \"2.1.0\"".to_string(),
+        };
+        let disabled = if self.disabled_monitors.is_empty() {
+            "disabled_monitors = []".to_string()
+        } else {
+            let entries: Vec<String> = self
+                .disabled_monitors
+                .iter()
+                .map(|m| format!("    {},", m.to_toml()))
+                .collect();
+            format!("disabled_monitors = [\n{}\n]", entries.join("\n"))
+        };
+        let last_spot = match &self.last_spot {
+            Some(spot) => format!(
+                "last_spot = {{ monitor = {}, x = {} }}",
+                spot.monitor.to_toml(),
+                spot.x
+            ),
+            None => "# last_spot = (written when the app closes)".to_string(),
+        };
+        format!(
+            "\
+# DesktopPet settings.
+# The app saves your choices here. Edit this file while the app is closed,
+# or use Settings in the pet's right-click menu.
+
+# Selected pet: the folder name in the pets folder.
+{pet}
+
+# Switch to a random pet each time the pet turns around: true or false.
+random = {random}
+
+# Jump height in pixels when you left-click the pet. 0 turns jumping off.
+# No upper limit.
+jump_height = {jump_height:?}
+
+# \"static\": every jump is jump_height.
+# \"dynamic\": each jump is a random height, from a tenth of jump_height up to all of it.
+jump_mode = \"{jump_mode}\"
+
+# Click the pet again in mid-air to jump higher from where it is: true or false.
+# It always falls back down to the floor.
+double_jump = {double_jump}
+
+# Drag the pet and let go to drop it; flick it to throw it.
+# A thrown or dropped pet bounces when it lands: true or false.
+bounce = {bounce}
+
+# The pet may turn around at random. Seconds between chances,
+# picked at random between these two values.
+turn_min_secs = {turn_min_secs}
+turn_max_secs = {turn_max_secs}
+
+# Check GitHub for new versions: true or false. You are asked before anything installs.
+auto_update = {auto_update}
+
+# Hours between update checks (1 to 168).
+update_hours = {update_hours}
+
+# A version you chose to skip. Automatic checks will not offer it again.
+{skipped}
+
+# Monitors the pet may not use. Easiest to change with the monitor picture in Settings.
+{disabled}
+
+# Where the pet starts: \"primary\" (the primary monitor) or \"last\" (where it was when
+# the app last closed).
+start = \"{start}\"
+
+# Where the pet was when the app last closed. The app writes this.
+{last_spot}
+",
+            start = self.start.as_str(),
+            random = self.random,
+            jump_height = self.jump_height,
+            jump_mode = self.jump_mode.as_str(),
+            double_jump = self.double_jump,
+            bounce = self.bounce,
+            turn_min_secs = self.turn_min_secs,
+            turn_max_secs = self.turn_max_secs,
+            auto_update = self.auto_update,
+            update_hours = self.update_hours,
+        )
+    }
+
+    /// Writes the settings. Writes a temporary file first, so a crash never leaves a
+    /// half-written file.
+    pub fn save(&self, path: &Path) -> Result<(), String> {
+        let temp = path.with_extension("toml.tmp");
+        fs::write(&temp, self.to_text())
+            .and_then(|()| fs::rename(&temp, path))
+            .map_err(|e| format!("could not save {}: {e}", path.display()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_path(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("desktoppet-settings-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir.join(SETTINGS_FILE)
+    }
+
+    fn form<'a>(jump: &'a str, min: &'a str, max: &'a str, hours: &'a str) -> FormInput<'a> {
+        FormInput {
+            pet: Some("dog".into()),
+            random: false,
+            jump_height: jump,
+            jump_mode: JumpMode::Dynamic,
+            double_jump: false,
+            bounce: false,
+            turn_min_secs: min,
+            turn_max_secs: max,
+            auto_update: true,
+            update_hours: hours,
+            monitors: &[],
+            start: StartSpot::Last,
+        }
+    }
+
+    fn monitor_ref(device: &str, left: i32) -> MonitorRef {
+        MonitorRef {
+            device: device.into(),
+            left,
+            top: 0,
+            width: 1920,
+            height: 1080,
+        }
+    }
+
+    #[test]
+    fn round_trips() {
+        let path = temp_path("roundtrip");
+        let settings = Settings {
+            pet: Some("goose".into()),
+            random: true,
+            jump_height: 35.5,
+            jump_mode: JumpMode::Dynamic,
+            double_jump: false,
+            bounce: false,
+            turn_min_secs: 2,
+            turn_max_secs: 4,
+            auto_update: false,
+            update_hours: 12,
+            skipped_version: Some("2.3.0".into()),
+            disabled_monitors: vec![
+                monitor_ref("\\\\.\\DISPLAY2", 1920),
+                monitor_ref("\\\\.\\DISPLAY3", -1920),
+            ],
+            start: StartSpot::Last,
+            last_spot: Some(LastSpot {
+                monitor: monitor_ref("\\\\.\\DISPLAY1", 0),
+                x: 812,
+            }),
+        };
+        settings.save(&path).unwrap();
+        assert_eq!(Settings::load(&path), settings);
+
+        // Saving again replaces the file.
+        let changed = Settings {
+            pet: Some("dog \"the\" pup".into()),
+            ..Settings::default()
+        };
+        changed.save(&path).unwrap();
+        assert_eq!(Settings::load(&path), changed);
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn missing_or_broken_file_gives_defaults() {
+        let path = temp_path("broken");
+        assert_eq!(Settings::load(&path), Settings::default());
+        fs::write(&path, "pet = [not valid").unwrap();
+        assert_eq!(Settings::load(&path), Settings::default());
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn older_file_gets_update_defaults() {
+        let settings: Settings = toml::from_str("pet = \"duck\"\nfuture_option = 3\n").unwrap();
+        assert_eq!(settings.pet.as_deref(), Some("duck"));
+        assert!(settings.auto_update);
+        assert_eq!(settings.update_hours, 4);
+        assert_eq!(settings.jump_mode, JumpMode::Static);
+        assert!(settings.double_jump);
+    }
+
+    #[test]
+    fn unknown_jump_mode_gives_defaults() {
+        let path = temp_path("jumpmode");
+        fs::write(&path, "jump_mode = \"bouncy\"\n").unwrap();
+        assert_eq!(Settings::load(&path), Settings::default());
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn written_file_has_every_setting() {
+        let text = Settings::default().to_text();
+        for key in [
+            "pet",
+            "random",
+            "jump_height",
+            "jump_mode",
+            "double_jump",
+            "bounce",
+            "turn_min_secs",
+            "turn_max_secs",
+            "auto_update",
+            "update_hours",
+            "skipped_version",
+            "disabled_monitors",
+            "start",
+            "last_spot",
+        ] {
+            assert!(text.contains(key), "{key} in file");
+        }
+        assert_eq!(
+            toml::from_str::<Settings>(&text).unwrap(),
+            Settings::default()
+        );
+    }
+
+    #[test]
+    fn out_of_range_values_fall_back() {
+        let settings: Settings = toml::from_str(
+            "jump_height = -5.0\nturn_min_secs = 40\nturn_max_secs = 10\nupdate_hours = 0\n",
+        )
+        .unwrap();
+        let (repaired, fixes) = settings.validated();
+        assert_eq!(fixes.len(), 3);
+        let high: Settings = toml::from_str("jump_height = 100000.0\n").unwrap();
+        assert!(high.validated().1.is_empty(), "no upper limit");
+        assert!((repaired.jump_height - 20.0).abs() < f32::EPSILON);
+        assert_eq!((repaired.turn_min_secs, repaired.turn_max_secs), (10, 30));
+        assert_eq!(repaired.update_hours, 4);
+    }
+
+    #[test]
+    fn form_values_are_checked() {
+        let base = Settings {
+            skipped_version: Some("2.5.0".into()),
+            ..Settings::default()
+        };
+        let ok = base.with_form(&form(" 35 ", "5", "8", "12")).unwrap();
+        assert_eq!(ok.pet.as_deref(), Some("dog"));
+        assert!((ok.jump_height - 35.0).abs() < f32::EPSILON);
+        assert_eq!(ok.jump_mode, JumpMode::Dynamic);
+        assert!(!ok.double_jump);
+        assert_eq!((ok.turn_min_secs, ok.turn_max_secs), (5, 8));
+        assert_eq!(ok.update_hours, 12);
+        assert_eq!(
+            ok.skipped_version.as_deref(),
+            Some("2.5.0"),
+            "kept from base"
+        );
+        assert_eq!(ok.start, StartSpot::Last);
+
+        assert!(
+            base.with_form(&form("0", "1", "1", "1")).is_ok(),
+            "0 turns jumping off"
+        );
+        assert!(base.with_form(&form("", "10", "30", "4")).is_err());
+        assert!(
+            base.with_form(&form("50000", "10", "30", "4")).is_ok(),
+            "no upper limit"
+        );
+        assert!(base.with_form(&form("-1", "10", "30", "4")).is_err());
+        assert!(base.with_form(&form("20", "0", "30", "4")).is_err());
+        assert!(base.with_form(&form("20", "30", "10", "4")).is_err());
+        assert!(base.with_form(&form("20", "10", "abc", "4")).is_err());
+        assert!(base.with_form(&form("20", "10", "30", "0")).is_err());
+        assert!(base.with_form(&form("20", "10", "30", "169")).is_err());
+    }
+
+    #[test]
+    fn form_monitor_choices_keep_unplugged_ones() {
+        let unplugged = monitor_ref("\\\\.\\DISPLAY7", 5000);
+        let base = Settings {
+            disabled_monitors: vec![unplugged.clone(), monitor_ref("\\\\.\\DISPLAY2", 1920)],
+            ..Settings::default()
+        };
+        let one = monitor_ref("\\\\.\\DISPLAY1", 0);
+        let two = monitor_ref("\\\\.\\DISPLAY2", 1920);
+        let three = monitor_ref("\\\\.\\DISPLAY3", -1920);
+        let choices = [(one, true), (two, true), (three.clone(), false)];
+        let input = FormInput {
+            monitors: &choices,
+            ..form("20", "10", "30", "4")
+        };
+        let saved = base.with_form(&input).unwrap();
+        assert_eq!(
+            saved.disabled_monitors,
+            [unplugged, three],
+            "2 turned back on"
+        );
+
+        let none_on = [(monitor_ref("\\\\.\\DISPLAY1", 0), false)];
+        let input = FormInput {
+            monitors: &none_on,
+            ..form("20", "10", "30", "4")
+        };
+        assert!(base.with_form(&input).is_err(), "at least one stays on");
+    }
+}

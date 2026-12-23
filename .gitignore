@@ -1,0 +1,20 @@
+# Build output (cargo and build.ps1)
+/target
+/dist
+*.pdb
+
+# Files the app writes while running from a build folder
+*.log
+/settings.toml
+/pets/
+
+# Editor and OS clutter (the shared .vscode/settings.json and extensions.json stay)
+.vscode/*
+!.vscode/settings.json
+!.vscode/extensions.json
+.idea/
+*.swp
+*~
+Thumbs.db
+Desktop.ini
+.DS_Store
