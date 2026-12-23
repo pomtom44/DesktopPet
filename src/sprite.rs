@@ -140,6 +140,34 @@ impl Animation {
         Self { frames }
     }
 
+    /// Returns a copy turned a quarter turn anticlockwise: the right side ends up on top and
+    /// the bottom on the right. A right-facing pet then climbs a wall on its right.
+    pub fn rotated_anticlockwise(&self) -> Self {
+        let frames = self
+            .frames
+            .iter()
+            .map(|frame| {
+                let (width, height) = (frame.width as usize, frame.height as usize);
+                let mut pixels = vec![0; frame.pixels.len()];
+                for y in 0..height {
+                    for x in 0..width {
+                        // (x, y) moves to (y, width - 1 - x) in a `height` wide image.
+                        let from = (y * width + x) * 4;
+                        let to = ((width - 1 - x) * height + y) * 4;
+                        pixels[to..to + 4].copy_from_slice(&frame.pixels[from..from + 4]);
+                    }
+                }
+                Frame {
+                    width: frame.height,
+                    height: frame.width,
+                    pixels,
+                    delay: frame.delay,
+                }
+            })
+            .collect();
+        Self { frames }
+    }
+
     pub fn width(&self) -> u32 {
         self.frames[0].width
     }
@@ -345,6 +373,37 @@ mod tests {
         }
         .mirrored();
         assert_eq!(animation.frames[0].pixels, vec![2, 2, 2, 2, 1, 1, 1, 1]);
+    }
+
+    #[test]
+    fn rotation_puts_the_right_side_on_top() {
+        // 2x1: A on the left, B on the right. Turned anticlockwise: 1x2, B above A.
+        let frame = Frame {
+            width: 2,
+            height: 1,
+            pixels: vec![1, 1, 1, 1, 2, 2, 2, 2],
+            delay: DEFAULT_DELAY,
+        };
+        let turned = Animation {
+            frames: vec![frame],
+        }
+        .rotated_anticlockwise();
+        assert_eq!((turned.width(), turned.height()), (1, 2));
+        assert_eq!(turned.frames[0].pixels, vec![2, 2, 2, 2, 1, 1, 1, 1]);
+
+        // 2x2: a b / c d becomes b d / a c.
+        let frame = Frame {
+            width: 2,
+            height: 2,
+            pixels: [1u8, 2, 3, 4].iter().flat_map(|&v| [v; 4]).collect(),
+            delay: DEFAULT_DELAY,
+        };
+        let turned = Animation {
+            frames: vec![frame],
+        }
+        .rotated_anticlockwise();
+        let order: Vec<u8> = turned.frames[0].pixels.chunks(4).map(|p| p[0]).collect();
+        assert_eq!(order, [2, 4, 1, 3]);
     }
 
     #[test]

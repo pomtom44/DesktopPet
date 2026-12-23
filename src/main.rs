@@ -2,6 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod autostart;
 mod identify;
 mod library;
 mod logfile;
@@ -11,6 +12,7 @@ mod pet;
 mod settings;
 mod settings_window;
 mod sprite;
+mod tray;
 mod update_ui;
 mod updater;
 mod window;
@@ -48,6 +50,7 @@ const CMD_QUIT: usize = 1;
 const CMD_RANDOM: usize = 2;
 const CMD_SETTINGS: usize = 3;
 const CMD_QUIT_ALL: usize = 4;
+const CMD_CLICK_THROUGH: usize = 5;
 const CMD_PET_BASE: usize = 1000;
 
 thread_local! {
@@ -79,10 +82,13 @@ fn run() -> Result<(), String> {
         SetTimer(Some(hwnd), TICK_TIMER, TICK_MS, None);
         SetTimer(Some(hwnd), UPDATE_TIMER, UPDATE_TIMER_MS, None);
     }
+    if with_app(|app| app.settings().click_through) == Some(true) {
+        apply_click_through(hwnd, true, false);
+    }
     report_problems(&problems);
     // `DesktopPet.exe --settings` opens the Settings window at launch.
     if std::env::args().any(|arg| arg == "--settings") {
-        open_settings();
+        open_settings(hwnd);
     }
 
     // SAFETY: standard message loop on the window's thread.
@@ -158,6 +164,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             show_menu(hwnd);
             LRESULT(0)
         }
+        tray::WM_TRAY => {
+            let mouse = (lparam.0 as u32) & 0xFFFF;
+            if mouse == WM_LBUTTONUP || mouse == WM_RBUTTONUP {
+                show_menu(hwnd);
+            }
+            LRESULT(0)
+        }
+        msg if msg == tray::taskbar_created() => {
+            let wanted = with_app(|app| app.settings().click_through) == Some(true);
+            tray::restore(hwnd, wanted);
+            LRESULT(0)
+        }
         WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
             with_app(App::refresh_layout);
             // SAFETY: forwarding the message unchanged.
@@ -165,6 +183,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_DESTROY => {
             with_app(App::save_last_spot);
+            tray::hide(hwnd);
             // SAFETY: our own timer on our own window.
             unsafe {
                 let _ = KillTimer(Some(hwnd), TICK_TIMER);
@@ -234,7 +253,9 @@ pub(crate) fn with_app<T>(f: impl FnOnce(&mut App) -> T) -> Option<T> {
 
 /// Shows the right-click menu at the cursor and runs the chosen command.
 fn show_menu(hwnd: HWND) {
-    let Some((names, current, random)) = with_app(|app| app.pet_names()) else {
+    let Some(((names, current, random), click_through)) =
+        with_app(|app| (app.pet_names(), app.settings().click_through))
+    else {
         return;
     };
     let others = window::other_pets(hwnd).len();
@@ -260,6 +281,12 @@ fn show_menu(hwnd: HWND) {
             );
         }
         append(menu, MF_SEPARATOR, 0, &HSTRING::new());
+        append(
+            menu,
+            checked(click_through),
+            CMD_CLICK_THROUGH,
+            &HSTRING::from("Click-through (ignore the mouse)"),
+        );
         append(menu, MF_STRING, CMD_SETTINGS, &HSTRING::from("Settings..."));
         append(menu, MF_SEPARATOR, 0, &HSTRING::new());
         append(menu, MF_STRING, CMD_QUIT, &HSTRING::from("Quit"));
@@ -308,7 +335,12 @@ fn show_menu(hwnd: HWND) {
                 let _ = DestroyWindow(hwnd);
             }
         }
-        CMD_SETTINGS => open_settings(),
+        CMD_SETTINGS => open_settings(hwnd),
+        CMD_CLICK_THROUGH => {
+            let on = !click_through;
+            with_app(|app| app.set_click_through(on));
+            apply_click_through(hwnd, on, on);
+        }
         CMD_RANDOM => {
             with_app(App::select_random);
         }
@@ -335,7 +367,18 @@ fn append(
     }
 }
 
-fn open_settings() {
+/// Makes the pet ignore the mouse or take clicks again. While it ignores the mouse, its menu
+/// is on a notification-area icon; `announce` also says so in a notification.
+fn apply_click_through(hwnd: HWND, on: bool, announce: bool) {
+    window::set_click_through(hwnd, on);
+    if on {
+        tray::show(hwnd, announce);
+    } else {
+        tray::hide(hwnd);
+    }
+}
+
+fn open_settings(hwnd: HWND) {
     let Some(form) = with_app(|app| {
         let (pets, current_pet) = app.pet_choices();
         let (monitors, pet_point) = app.monitor_view();
@@ -352,9 +395,15 @@ fn open_settings() {
     settings_window::open(
         &form,
         settings_window::Handlers {
-            save: Rc::new(|settings| {
-                with_app(|app| app.apply_settings(settings))
-                    .unwrap_or_else(|| Err("The app is busy. Try again.".into()))
+            save: Rc::new(move |settings| {
+                let was = with_app(|app| app.settings().click_through).unwrap_or(false);
+                let result = with_app(|app| app.apply_settings(settings))
+                    .unwrap_or_else(|| Err("The app is busy. Try again.".into()));
+                let now = with_app(|app| app.settings().click_through).unwrap_or(was);
+                if now != was {
+                    apply_click_through(hwnd, now, now);
+                }
+                result
             }),
             open_folder: Rc::new(|| {
                 if let Some(dir) = with_app(|app| app.pets_dir().to_path_buf()) {

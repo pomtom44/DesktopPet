@@ -1,6 +1,14 @@
 //! Pet movement: walks along the floor of its monitor, crosses to neighbouring monitors
 //! whose floors line up, turns around now and then, jumps when clicked, and can be picked
 //! up and dropped with the mouse.
+//!
+//! At the edges of a floor it may fall to a lower monitor or climb to a higher one. An edge is
+//! a wall (where the pet would turn around) or the end of a stretch of floor that passes over
+//! a lower monitor, like a bridge. The pet never falls from the middle of a floor and never
+//! climbs down.
+//!
+//! Base jumps: at a wall or a crossing to another monitor, the pet may climb part way up the
+//! edge and leap off, falling back down in an arc.
 
 use std::time::Duration;
 
@@ -8,9 +16,6 @@ use crate::monitors::{Edge, Layout};
 
 /// Largest floor height difference the pet steps across between monitors, in pixels.
 pub const MAX_FLOOR_STEP: i32 = 64;
-
-/// Chance of turning around at each random roll.
-const TURN_CHANCE: f64 = 0.5;
 
 /// Jump gravity in pixels per second squared. A 20 px jump lasts about 0.3 s.
 const GRAVITY: f32 = 2000.0;
@@ -28,6 +33,52 @@ const WALL_BOUNCE: f32 = 0.6;
 /// still bounces.
 const FLOOR_BOUNCE: f32 = 0.35;
 const MIN_BOUNCE_SPEED: f32 = 250.0;
+
+/// How long a pet that climbed off the top of its screen stays out of sight before it walks
+/// onto the higher floor, in milliseconds.
+const VOID_WAIT_MS: std::ops::RangeInclusive<u64> = 1000..=2000;
+
+/// Lowest base jump climb, in pixels, when the screen is tall enough.
+const BASE_JUMP_MIN: i32 = 150;
+/// Room kept between the top of a base jump climb and the top of the screen, in pixels.
+const BASE_JUMP_TOP_MARGIN: i32 = 20;
+/// Sideways and upward speed of the leap off the edge, in pixels per second.
+const LEAP_SIDE_SPEED: std::ops::RangeInclusive<f32> = 350.0..=700.0;
+const LEAP_RISE_SPEED: std::ops::RangeInclusive<f32> = 200.0..=600.0;
+
+/// Extra sideways distance a falling pet covers past the edge of the floor it lands on, so it
+/// lands fully on it.
+const LANDING_MARGIN: f32 = 2.0;
+
+/// What the window shows: the pet walking one way, or climbing a wall on one side.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pose {
+    Walk(Facing),
+    Climb(Edge),
+}
+
+/// A climb up the inside of a wall of the pet's monitor.
+#[derive(Clone, Copy, Debug)]
+struct Climb {
+    /// The side of the monitor the wall is on.
+    wall: Edge,
+    /// Screen x of the wall.
+    wall_x: i32,
+    /// Screen y of the bottom of the climbing pet. It goes up as the pet climbs.
+    bottom: f32,
+    /// The floor at the top: its monitor, its y, and where the pet stands on it.
+    target: usize,
+    top: i32,
+    target_x: f32,
+    /// Set when the higher floor is above the top of the pet's screen, with a gap between the
+    /// screens: the y of that top. The pet climbs out of sight, waits, then walks onto the
+    /// higher floor from its edge.
+    void_top: Option<i32>,
+    /// Time left out of sight, once the pet has climbed off the top.
+    wait: Option<Duration>,
+    /// A base jump: at the top the pet leaps off this way instead of stepping onto a floor.
+    leap: Option<Facing>,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Facing {
@@ -99,6 +150,18 @@ pub struct Behavior {
     /// The pet rolls for a random turn every `turn_min_secs..=turn_max_secs` seconds.
     pub turn_min_secs: u64,
     pub turn_max_secs: u64,
+    /// Chance, from 0 to 1, of turning around at each random roll.
+    pub turn_chance: f32,
+    /// Chance, from 0 to 1, of a base jump each time the pet reaches a wall or a crossing.
+    pub base_jump_chance: f32,
+    /// Gravity as a share of normal: 1 is normal, below 1 floatier, above 1 heavier.
+    pub gravity: f32,
+    /// Chance, from 0 to 1, of falling to a lower monitor each time the pet reaches an edge
+    /// with one below.
+    pub fall_chance: f32,
+    /// Chance, from 0 to 1, of climbing each time the pet reaches a wall with a higher floor
+    /// above.
+    pub climb_chance: f32,
 }
 
 /// Position and walking state. Positions are the window's top-left corner.
@@ -121,6 +184,9 @@ pub struct Pet {
     monitor: Option<usize>,
     /// Where the pet was picked up, `(monitor, x)`, while the user holds it.
     held_from: Option<(Option<usize>, f32)>,
+    /// The mouse button is down on the pet: it stops walking and climbing until released.
+    paused: bool,
+    climb: Option<Climb>,
     until_turn_check: Duration,
     rng: fastrand::Rng,
 }
@@ -141,6 +207,8 @@ impl Pet {
             side_speed: 0.0,
             monitor: None,
             held_from: None,
+            paused: false,
+            climb: None,
             until_turn_check: Duration::ZERO,
             rng,
         };
@@ -178,8 +246,19 @@ impl Pet {
         self.held_from.is_some()
     }
 
+    /// The mouse button went down on the pet (`true`) or was released (`false`). While it is
+    /// down the pet stops walking and climbing; jumps and falls carry on.
+    pub fn set_paused(&mut self, paused: bool) {
+        self.paused = paused;
+    }
+
+    pub fn is_climbing(&self) -> bool {
+        self.climb.is_some()
+    }
+
     /// The user picked the pet up. It stops walking and jumping until dropped.
     pub fn pick_up(&mut self) {
+        self.climb = None;
         if self.held_from.is_none() {
             self.held_from = Some((self.monitor, self.x));
         }
@@ -245,16 +324,35 @@ impl Pet {
         self.snap_to_floor(layout);
     }
 
+    /// Left edge of the window. A climbing pet is turned on its side, against the wall.
     pub fn x(&self) -> i32 {
-        self.x.round() as i32
+        match self.climb {
+            Some(climb) => match climb.wall {
+                Edge::Right => climb.wall_x - self.body.height + self.body.ground_offset,
+                Edge::Left => climb.wall_x - self.body.ground_offset,
+            },
+            None => self.x.round() as i32,
+        }
     }
 
+    /// Top edge of the window.
     pub fn y(&self) -> i32 {
-        self.y
+        match self.climb {
+            Some(climb) => climb.bottom.round() as i32 - self.body.width,
+            None => self.y,
+        }
     }
 
+    #[cfg(test)]
     pub fn facing(&self) -> Facing {
         self.facing
+    }
+
+    pub fn pose(&self) -> Pose {
+        match self.climb {
+            Some(climb) => Pose::Climb(climb.wall),
+            None => Pose::Walk(self.facing),
+        }
     }
 
     /// Changes jump and turn settings. The next random turn is re-timed with the new range.
@@ -267,6 +365,7 @@ impl Pet {
 
     /// Switches to a pet of another size or speed, keeping its center where it is.
     pub fn set_body(&mut self, body: Body, layout: &Layout) {
+        self.climb = None;
         let center = self.center();
         self.body = body;
         self.x = center - body.width as f32 / 2.0;
@@ -280,6 +379,7 @@ impl Pet {
         if self.is_held() {
             return;
         }
+        self.climb = None;
         let feet = self.y + self.body.height - self.body.ground_offset - 1;
         match layout
             .index_at(self.center() as i32, feet)
@@ -297,7 +397,7 @@ impl Pet {
     /// Starts a jump. In mid-air, jumps again from the current height when double jump is
     /// on. Ignored when jumping is turned off.
     pub fn jump(&mut self) {
-        if self.is_held() {
+        if self.is_held() || self.is_climbing() {
             return;
         }
         let max = self.behavior.jump_height;
@@ -321,14 +421,20 @@ impl Pet {
         if self.is_held() {
             return false;
         }
+        if self.climb.is_some() {
+            if !self.paused {
+                self.advance_climb(dt, layout);
+            }
+            return false;
+        }
         let mut turned = false;
         if self.thrown {
             self.fly(dt, layout);
-        } else {
+        } else if !self.paused {
             turned = self.random_turn(dt);
             self.walk(dt, layout);
         }
-        self.advance_jump(dt);
+        self.advance_jump(dt, layout);
         if self.thrown && !self.airborne && self.side_speed == 0.0 {
             // Came to rest: back to walking.
             self.thrown = false;
@@ -402,6 +508,10 @@ impl Pet {
                     self.rise_speed = 0.0;
                 }
             }
+        } else if let Some(up) = layout.floor_past_wall(index, edge, feet) {
+            // High above a floor that reaches past this wall: carries on over that floor.
+            self.lift -= (monitor.floor() - layout.monitors[up].floor()) as f32;
+            self.monitor = Some(up);
         } else {
             self.x = match edge {
                 Edge::Right => self.max_x(monitor.work.right),
@@ -413,15 +523,32 @@ impl Pet {
     }
 
     /// Moves along the jump arc. Exact for constant gravity, so the peak does not depend on
-    /// the tick length. Landing is always on the floor.
-    fn advance_jump(&mut self, dt: Duration) {
+    /// the tick length. Lands on the first floor the pet's feet come down onto: its own, or a
+    /// higher one it rose above.
+    fn advance_jump(&mut self, dt: Duration, layout: &Layout) {
         if !self.airborne {
             return;
         }
         let dt = dt.as_secs_f32();
         let gravity = self.gravity();
+        let lift_before = self.lift;
         self.lift += self.rise_speed * dt - gravity * dt * dt / 2.0;
         self.rise_speed -= gravity * dt;
+        if self.rise_speed < 0.0
+            && let Some(index) = self.monitor
+            && let Some(monitor) = layout.get(index)
+        {
+            let floor = monitor.floor() as f32;
+            if let Some(up) = layout.floor_between(
+                index,
+                self.center() as i32,
+                floor - lift_before,
+                floor - self.lift,
+            ) {
+                self.lift -= (monitor.floor() - layout.monitors[up].floor()) as f32;
+                self.monitor = Some(up);
+            }
+        }
         if self.lift <= 0.0 {
             self.lift = 0.0;
             let impact = -self.rise_speed;
@@ -435,7 +562,8 @@ impl Pet {
     }
 
     fn gravity(&self) -> f32 {
-        if self.thrown { THROW_GRAVITY } else { GRAVITY }
+        let base = if self.thrown { THROW_GRAVITY } else { GRAVITY };
+        base * self.behavior.gravity
     }
 
     fn center(&self) -> f32 {
@@ -466,7 +594,7 @@ impl Pet {
             }
             _ => {
                 self.schedule_turn_check();
-                let turn = self.rng.f64() < TURN_CHANCE;
+                let turn = self.roll(self.behavior.turn_chance);
                 if turn {
                     self.facing = self.facing.flipped();
                 }
@@ -492,10 +620,57 @@ impl Pet {
         let Some(monitor) = layout.get(index) else {
             return;
         };
+        let grounded = !self.airborne;
+        let before_x = self.x;
+        let before_below = self.monitor_below(layout);
 
         self.x += self.facing.sign() * self.body.speed * dt.as_secs_f32();
+
+        // The ends of a stretch of floor over a lower monitor, like a bridge: one roll each
+        // time the pet walks onto or off it.
+        if grounded {
+            let after_below = self.monitor_below(layout);
+            if after_below != before_below {
+                if let Some(below) = before_below {
+                    let after_x = self.x;
+                    self.x = before_x;
+                    if self.try_fall(below, layout) {
+                        return;
+                    }
+                    self.x = after_x;
+                }
+                if let Some(below) = after_below
+                    && self.try_fall(below, layout)
+                {
+                    return;
+                }
+            }
+        }
+
         let left_neighbor = layout.neighbor(index, Edge::Left, MAX_FLOOR_STEP);
         let right_neighbor = layout.neighbor(index, Edge::Right, MAX_FLOOR_STEP);
+
+        // Reaching a crossing to another monitor: a chance of a base jump first.
+        if grounded {
+            let width = self.body.width as f32;
+            let (edge, neighbor, reached) = match self.facing {
+                Facing::Right => {
+                    let line = monitor.work.right as f32;
+                    (
+                        Edge::Right,
+                        right_neighbor,
+                        before_x + width < line && self.x + width >= line,
+                    )
+                }
+                Facing::Left => {
+                    let line = monitor.work.left as f32;
+                    (Edge::Left, left_neighbor, before_x > line && self.x <= line)
+                }
+            };
+            if neighbor.is_some() && reached && self.try_base_jump(edge, true, layout) {
+                return;
+            }
+        }
 
         // Hand over to the neighbour once the pet's center crosses the edge.
         let center = self.center();
@@ -508,14 +683,321 @@ impl Pet {
             return;
         }
 
-        // Turn around at edges with nowhere to go.
-        if left_neighbor.is_none() && self.x <= monitor.work.left as f32 {
-            self.x = monitor.work.left as f32;
-            self.facing = Facing::Right;
-        } else if right_neighbor.is_none() && self.x >= self.max_x(monitor.work.right) {
-            self.x = self.max_x(monitor.work.right);
-            self.facing = Facing::Left;
+        // A wall ahead: the edge the pet walks towards, with no monitor to step onto.
+        let (edge, wall_x, at_wall) = match self.facing {
+            Facing::Right => (
+                Edge::Right,
+                self.max_x(monitor.work.right),
+                right_neighbor.is_none() && self.x >= self.max_x(monitor.work.right),
+            ),
+            Facing::Left => (
+                Edge::Left,
+                monitor.work.left as f32,
+                left_neighbor.is_none() && self.x <= monitor.work.left as f32,
+            ),
+        };
+        if !at_wall {
+            return;
         }
+        if !grounded && self.over_wall(index, edge, layout) {
+            return;
+        }
+        self.x = wall_x;
+        if grounded && self.at_wall(edge, layout) {
+            return;
+        }
+        self.facing = self.facing.flipped();
+    }
+
+    /// A jumping pet at a wall whose feet are above a higher floor beyond it carries on onto
+    /// that floor. Returns `true` when it does.
+    fn over_wall(&mut self, index: usize, edge: Edge, layout: &Layout) -> bool {
+        let Some(monitor) = layout.get(index) else {
+            return false;
+        };
+        let feet = monitor.floor() - self.lift.round() as i32;
+        if let Some(up) = layout.floor_past_wall(index, edge, feet) {
+            self.lift -= (monitor.floor() - layout.monitors[up].floor()) as f32;
+            self.monitor = Some(up);
+            return true;
+        }
+        // Beside it: the pet goes on over that floor at once, walking onto it from its edge.
+        let Some(up) = layout
+            .higher_beside(index, edge)
+            .filter(|&i| layout.monitors[i].floor() >= feet)
+        else {
+            return false;
+        };
+        self.lift -= (monitor.floor() - layout.monitors[up].floor()) as f32;
+        self.monitor = Some(up);
+        true
+    }
+
+    /// The pet reached a wall on foot. It may climb to a higher floor, or fall to a lower
+    /// monitor beyond the wall or below it. Returns `true` when it does either.
+    fn at_wall(&mut self, edge: Edge, layout: &Layout) -> bool {
+        let Some(index) = self.monitor else {
+            return false;
+        };
+        if let Some(climb) = self.climb_target(index, edge, layout)
+            && self.roll(self.behavior.climb_chance)
+        {
+            self.climb = Some(climb);
+            return true;
+        }
+        if let Some(lower) = layout.lower_beside(index, edge)
+            && self.try_fall(lower, layout)
+        {
+            return true;
+        }
+        // The end of a floor over a lower monitor: turns, then steps off.
+        if let Some(below) = self.monitor_below(layout) {
+            self.facing = self.facing.flipped();
+            if self.try_fall(below, layout) {
+                return true;
+            }
+            self.facing = self.facing.flipped();
+        }
+        self.try_base_jump(edge, false, layout)
+    }
+
+    /// Rolls the base jump chance at `edge` of the pet's monitor and, on success, starts
+    /// climbing it. From a wall the pet leaps back away from it; from a crossing it leaps
+    /// back or on across, at random.
+    fn try_base_jump(&mut self, edge: Edge, crossing: bool, layout: &Layout) -> bool {
+        let Some(monitor) = self.monitor.and_then(|i| layout.get(i)) else {
+            return false;
+        };
+        let room = monitor.floor() - monitor.bounds.top - self.body.width - BASE_JUMP_TOP_MARGIN;
+        if self.body.speed <= 0.0 || room <= 0 || !self.roll(self.behavior.base_jump_chance) {
+            return false;
+        }
+        let height = self.rng.i32(BASE_JUMP_MIN.min(room)..=room);
+        let away = match edge {
+            Edge::Right => Facing::Left,
+            Edge::Left => Facing::Right,
+        };
+        let leap = if crossing && self.rng.bool() {
+            away.flipped()
+        } else {
+            away
+        };
+        let (wall_x, x) = match edge {
+            Edge::Right => (monitor.work.right, monitor.work.right - self.body.width),
+            Edge::Left => (monitor.work.left, monitor.work.left),
+        };
+        self.x = x as f32;
+        self.climb = Some(Climb {
+            wall: edge,
+            wall_x,
+            bottom: monitor.floor() as f32,
+            target: self.monitor.unwrap_or_default(),
+            top: monitor.floor() - height,
+            target_x: x as f32,
+            void_top: None,
+            wait: None,
+            leap: Some(leap),
+        });
+        true
+    }
+
+    /// The top of a base jump climb: leaps off the edge and falls in an arc.
+    fn leap_off(&mut self, climb: Climb, facing: Facing, layout: &Layout) {
+        let Some(monitor) = layout.get(climb.target) else {
+            return;
+        };
+        self.monitor = Some(climb.target);
+        self.x = climb.target_x;
+        self.facing = facing;
+        self.lift = (monitor.floor() as f32 - climb.bottom).max(0.0);
+        let side = self.rng.f32() * (LEAP_SIDE_SPEED.end() - LEAP_SIDE_SPEED.start())
+            + LEAP_SIDE_SPEED.start();
+        let rise = self.rng.f32() * (LEAP_RISE_SPEED.end() - LEAP_RISE_SPEED.start())
+            + LEAP_RISE_SPEED.start();
+        self.side_speed = facing.sign() * side;
+        self.rise_speed = rise;
+        self.airborne = true;
+        self.thrown = true;
+        self.snap_to_floor(layout);
+    }
+
+    /// Where a climb up `edge` of monitor `index` leads: the higher floor beyond the wall,
+    /// or the floor of a monitor right above. The nearer floor wins.
+    fn climb_target(&self, index: usize, edge: Edge, layout: &Layout) -> Option<Climb> {
+        let monitor = layout.get(index)?;
+        if self.body.speed <= 0.0 {
+            return None;
+        }
+        let width = self.body.width;
+        let beside = layout
+            .higher_beside(index, edge)
+            .map(|i| (i, &layout.monitors[i]))
+            // The pet fits on the floor above.
+            .filter(|(_, m)| m.work.width() >= width)
+            .map(|(i, m)| {
+                // From out of sight it walks in from beyond the edge; otherwise it steps on.
+                let unseen = m.floor() < monitor.bounds.top;
+                let x = match (edge, unseen) {
+                    (Edge::Right, false) => m.work.left,
+                    (Edge::Right, true) => m.work.left - width,
+                    (Edge::Left, false) => m.work.right - width,
+                    (Edge::Left, true) => m.work.right,
+                };
+                (i, m.floor(), x as f32, unseen)
+            });
+        let left = self.x.round() as i32;
+        // A monitor right above touches this one, so that climb is always in sight.
+        let above = layout
+            .above(index, left, left + width)
+            .map(|i| (i, layout.monitors[i].floor(), self.x, false));
+        let (target, top, target_x, unseen) = match (beside, above) {
+            (Some(a), Some(b)) => {
+                if a.1 >= b.1 {
+                    a
+                } else {
+                    b
+                }
+            }
+            (a, b) => a.or(b)?,
+        };
+        Some(Climb {
+            wall: edge,
+            wall_x: match edge {
+                Edge::Right => monitor.work.right,
+                Edge::Left => monitor.work.left,
+            },
+            bottom: monitor.floor() as f32,
+            target,
+            top,
+            target_x,
+            void_top: unseen.then_some(monitor.bounds.top),
+            wait: None,
+            leap: None,
+        })
+    }
+
+    /// Climbs at walking speed. At the top the pet stands on the new floor and walks on.
+    /// When the floor at the top is past a gap between screens, the pet climbs until it is
+    /// off the top of its screen, waits out of sight for a second or two, then walks onto the
+    /// higher floor from the edge on the side it climbed.
+    fn advance_climb(&mut self, dt: Duration, layout: &Layout) {
+        let Some(mut climb) = self.climb else { return };
+        let arrived = if let Some(void_top) = climb.void_top {
+            match climb.wait {
+                None => {
+                    climb.bottom -= self.body.speed * dt.as_secs_f32();
+                    if climb.bottom <= void_top as f32 {
+                        climb.bottom = void_top as f32;
+                        let ms = self.rng.u64(VOID_WAIT_MS);
+                        climb.wait = Some(Duration::from_millis(ms));
+                    }
+                    false
+                }
+                Some(left) => match left.checked_sub(dt) {
+                    Some(left) if !left.is_zero() => {
+                        climb.wait = Some(left);
+                        false
+                    }
+                    _ => true,
+                },
+            }
+        } else {
+            climb.bottom -= self.body.speed * dt.as_secs_f32();
+            climb.bottom <= climb.top as f32
+        };
+        if !arrived {
+            self.climb = Some(climb);
+            return;
+        }
+        self.climb = None;
+        if let Some(facing) = climb.leap {
+            self.leap_off(climb, facing, layout);
+            return;
+        }
+        self.monitor = Some(climb.target);
+        self.x = climb.target_x;
+        if climb.void_top.is_some() {
+            // Walks in from beyond the edge, facing the way it climbed.
+            self.facing = match climb.wall {
+                Edge::Right => Facing::Right,
+                Edge::Left => Facing::Left,
+            };
+            self.lift = 0.0;
+            self.snap_to_floor(layout);
+            return;
+        }
+        self.lift = 0.0;
+        self.keep_inside(layout);
+        self.snap_to_floor(layout);
+    }
+
+    /// The allowed monitor right under the pet's monitor that the whole pet is over.
+    fn monitor_below(&self, layout: &Layout) -> Option<usize> {
+        let left = self.x.round() as i32;
+        layout.below(self.monitor?, left, left + self.body.width)
+    }
+
+    /// Rolls the fall chance and, on success, steps off towards monitor `target`, which has a
+    /// lower floor. Never falls where the pet would not land fully on it.
+    fn try_fall(&mut self, target: usize, layout: &Layout) -> bool {
+        let Some(side_speed) = self.fall_speed(target, layout) else {
+            return false;
+        };
+        if !self.roll(self.behavior.fall_chance) {
+            return false;
+        }
+        let (Some(from), Some(to)) = (self.monitor.and_then(|i| layout.get(i)), layout.get(target))
+        else {
+            return false;
+        };
+        self.lift = (to.floor() - from.floor()) as f32;
+        self.monitor = Some(target);
+        self.rise_speed = 0.0;
+        self.airborne = true;
+        self.thrown = true;
+        self.side_speed = side_speed;
+        true
+    }
+
+    /// The sideways speed for a fall onto monitor `target`: walking speed where there is room,
+    /// and enough to land fully on it when it starts beyond the pet. `None` when the pet
+    /// cannot land fully on it, or it is not lower.
+    fn fall_speed(&self, target: usize, layout: &Layout) -> Option<f32> {
+        let from = layout.get(self.monitor?)?;
+        let to = layout.get(target)?;
+        let drop = (to.floor() - from.floor()) as f32;
+        if drop <= 0.0 {
+            return None;
+        }
+        let secs = (2.0 * drop / (THROW_GRAVITY * self.behavior.gravity)).sqrt();
+        let width = self.body.width as f32;
+        let (needed, room) = match self.facing {
+            Facing::Right => (
+                to.work.left as f32 - self.x,
+                to.work.right as f32 - width - self.x,
+            ),
+            Facing::Left => (
+                self.x + width - to.work.right as f32,
+                self.x - to.work.left as f32,
+            ),
+        };
+        let needed = if needed > 0.0 {
+            needed + LANDING_MARGIN
+        } else {
+            0.0
+        };
+        if room < needed {
+            return None;
+        }
+        let travel = (self.body.speed * secs).min(room).max(needed);
+        // Air drag slows the pet: it covers v (1 - e^(-k t)) / k in t seconds.
+        let speed = travel * AIR_DRAG / (1.0 - (-AIR_DRAG * secs).exp());
+        Some(self.facing.sign() * speed)
+    }
+
+    /// `true` with probability `chance`. A chance of 0 never succeeds and uses no random number.
+    fn roll(&mut self, chance: f32) -> bool {
+        chance > 0.0 && self.rng.f32() < chance
     }
 
     /// Clamps the pet inside its monitor after a size or layout change.
@@ -550,6 +1032,11 @@ mod tests {
         bounce: true,
         turn_min_secs: 10,
         turn_max_secs: 30,
+        turn_chance: 0.5,
+        base_jump_chance: 0.0,
+        gravity: 1.0,
+        fall_chance: 0.0,
+        climb_chance: 0.0,
     };
 
     const BODY: Body = Body {
@@ -1123,6 +1610,394 @@ mod tests {
         };
         assert!(count_landings(true) >= 2, "bounces");
         assert_eq!(count_landings(false), 1, "lands once");
+    }
+
+    use crate::monitors::tests::{bridge_layout, stacked_layout, step_layout};
+
+    /// A pet on monitor `index` of `layout` at `x`, facing `facing`, with these chances.
+    fn pet_on(layout: &Layout, index: usize, x: f32, facing: Facing, fall: f32, climb: f32) -> Pet {
+        let behavior = Behavior {
+            fall_chance: fall,
+            climb_chance: climb,
+            ..BEHAVIOR
+        };
+        let mut pet = Pet::new(BODY, behavior, layout, fastrand::Rng::with_seed(5));
+        pet.monitor = Some(index);
+        pet.x = x;
+        pet.facing = facing;
+        pet.snap_to_floor(layout);
+        pet
+    }
+
+    /// Runs in 10 ms steps without random turns. Returns the monitors visited.
+    fn run(pet: &mut Pet, layout: &Layout, secs: f32) -> Vec<usize> {
+        let mut visited = Vec::new();
+        for _ in 0..(secs * 100.0) as u32 {
+            pet.until_turn_check = Duration::from_secs(60);
+            pet.update(Duration::from_millis(10), layout);
+            if let Some(m) = pet.monitor
+                && visited.last() != Some(&m)
+            {
+                visited.push(m);
+            }
+        }
+        visited
+    }
+
+    fn standing_on(pet: &Pet, layout: &Layout, index: usize) -> bool {
+        pet.monitor == Some(index)
+            && !pet.airborne
+            && !pet.is_climbing()
+            && pet.y() == layout.monitors[index].floor() - BODY.height
+    }
+
+    #[test]
+    fn falls_at_the_start_of_a_bridge_onto_the_monitor_below() {
+        let layout = bridge_layout();
+        let mut pet = pet_on(&layout, 0, 480.0, Facing::Right, 1.0, 0.0);
+        run(&mut pet, &layout, 1.1);
+        assert_eq!(pet.monitor, Some(0), "not yet fully over it");
+        run(&mut pet, &layout, 0.15);
+        assert_eq!(pet.monitor, Some(1), "stepped off once fully over it");
+        assert!(pet.airborne);
+        run(&mut pet, &layout, 3.0);
+        assert!(standing_on(&pet, &layout, 1));
+        assert!(
+            (600..=1300).contains(&pet.x()),
+            "fully on it, x {}",
+            pet.x()
+        );
+    }
+
+    #[test]
+    fn never_falls_from_the_middle_of_a_bridge() {
+        let layout = bridge_layout();
+        let mut pet = pet_on(&layout, 0, 800.0, Facing::Right, 1.0, 0.0);
+        run(&mut pet, &layout, 4.0);
+        assert!(standing_on(&pet, &layout, 0), "still on the bridge");
+        assert_eq!(pet.x(), 1200);
+    }
+
+    #[test]
+    fn falls_at_the_far_end_of_a_bridge() {
+        let layout = bridge_layout();
+        let mut pet = pet_on(&layout, 0, 1250.0, Facing::Right, 1.0, 0.0);
+        run(&mut pet, &layout, 0.6);
+        assert!(pet.thrown, "stepped off");
+        settle(&mut pet, &layout, 3.0);
+        assert!(standing_on(&pet, &layout, 1));
+        assert!(
+            (1290..=1300).contains(&pet.x()),
+            "dropped at the end, x {}",
+            pet.x()
+        );
+    }
+
+    #[test]
+    fn no_fall_with_zero_chance_or_turned_off_monitor() {
+        let layout = bridge_layout();
+        let mut pet = pet_on(&layout, 0, 400.0, Facing::Right, 0.0, 0.0);
+        run(&mut pet, &layout, 12.0);
+        assert!(standing_on(&pet, &layout, 0), "walked the whole bridge");
+        assert!(pet.x() > 1400);
+
+        let mut off = bridge_layout();
+        off.monitors[1].enabled = false;
+        let mut pet = pet_on(&off, 0, 400.0, Facing::Right, 1.0, 1.0);
+        run(&mut pet, &off, 12.0);
+        assert!(standing_on(&pet, &off, 0));
+    }
+
+    #[test]
+    fn falls_off_the_side_of_stacked_monitors_and_climbs_back() {
+        let layout = stacked_layout();
+        let mut pet = pet_on(&layout, 0, 1790.0, Facing::Right, 1.0, 0.0);
+        run(&mut pet, &layout, 3.0);
+        assert!(standing_on(&pet, &layout, 1), "fell at the wall");
+        assert_eq!(pet.facing(), Facing::Left, "turned before stepping off");
+        assert!((0..=1820).contains(&pet.x()));
+
+        let mut pet = pet_on(&layout, 1, 1790.0, Facing::Right, 0.0, 1.0);
+        run(&mut pet, &layout, 0.5);
+        assert_eq!(pet.pose(), Pose::Climb(Edge::Right));
+        assert_eq!(pet.x(), 1920 - BODY.height, "against the wall");
+        let visited = run(&mut pet, &layout, 15.0);
+        assert!(standing_on(&pet, &layout, 0), "climbed to the top floor");
+        assert_eq!(visited, [1, 0]);
+    }
+
+    #[test]
+    fn climbs_from_under_a_bridge_back_onto_it() {
+        let layout = bridge_layout();
+        let mut pet = pet_on(&layout, 1, 1250.0, Facing::Right, 0.0, 1.0);
+        run(&mut pet, &layout, 0.6);
+        assert!(pet.is_climbing());
+        // 608 px at 100 px per second.
+        run(&mut pet, &layout, 7.0);
+        assert!(standing_on(&pet, &layout, 0));
+        assert!(pet.x() >= 1290);
+    }
+
+    #[test]
+    fn no_climb_to_a_turned_off_monitor() {
+        let mut layout = stacked_layout();
+        layout.monitors[0].enabled = false;
+        let mut pet = pet_on(&layout, 1, 1790.0, Facing::Right, 0.0, 1.0);
+        run(&mut pet, &layout, 1.0);
+        assert!(!pet.is_climbing());
+        assert_eq!(pet.facing(), Facing::Left, "turned at the wall");
+    }
+
+    #[test]
+    fn steps_off_a_wall_onto_a_lower_monitor_beside_it() {
+        let layout = step_layout();
+        let mut pet = pet_on(&layout, 0, 1790.0, Facing::Right, 1.0, 0.0);
+        run(&mut pet, &layout, 3.0);
+        assert!(standing_on(&pet, &layout, 1));
+        assert!(pet.x() >= 1920, "fully on the lower monitor, x {}", pet.x());
+    }
+
+    #[test]
+    fn climbs_a_wall_onto_a_higher_monitor_beside_it() {
+        let layout = step_layout();
+        let mut pet = pet_on(&layout, 1, 1950.0, Facing::Left, 0.0, 1.0);
+        run(&mut pet, &layout, 0.5);
+        assert_eq!(pet.pose(), Pose::Climb(Edge::Left));
+        assert_eq!(pet.x(), 1920);
+        run(&mut pet, &layout, 5.0);
+        assert!(standing_on(&pet, &layout, 0));
+        assert!(pet.x() <= 1820, "walks on along the higher floor");
+    }
+
+    #[test]
+    fn paused_pet_holds_still_and_does_not_climb() {
+        let layout = stacked_layout();
+        let mut pet = pet_on(&layout, 1, 1810.0, Facing::Right, 0.0, 1.0);
+        pet.set_paused(true);
+        run(&mut pet, &layout, 1.0);
+        assert_eq!(pet.x(), 1810);
+        pet.set_paused(false);
+        run(&mut pet, &layout, 0.3);
+        assert!(pet.is_climbing());
+        pet.set_paused(true);
+        let y = pet.y();
+        run(&mut pet, &layout, 1.0);
+        assert_eq!(pet.y(), y, "climb paused");
+        pet.jump();
+        assert!(!pet.airborne, "no jumping off a wall");
+    }
+
+    #[test]
+    fn picking_up_a_climbing_pet_ends_the_climb() {
+        let layout = stacked_layout();
+        let mut pet = pet_on(&layout, 1, 1810.0, Facing::Right, 0.0, 1.0);
+        run(&mut pet, &layout, 1.0);
+        assert!(pet.is_climbing());
+        pet.pick_up();
+        assert!(!pet.is_climbing());
+        pet.move_held(500, 1500);
+        pet.drop(&layout);
+        run(&mut pet, &layout, 3.0);
+        assert!(standing_on(&pet, &layout, 1));
+    }
+
+    #[test]
+    fn throw_up_onto_a_higher_floor_lands_there() {
+        let layout = stacked_layout();
+        let mut pet = pet_on(&layout, 1, 500.0, Facing::Right, 0.0, 0.0);
+        pet.pick_up();
+        pet.move_held(500, 1900);
+        pet.throw(&layout, (0.0, -4500.0));
+        let visited = settle(&mut pet, &layout, 5.0);
+        assert_eq!(visited, [1, 0]);
+        assert!(
+            standing_on(&pet, &layout, 0),
+            "new floor is the top monitor"
+        );
+
+        let mut off = stacked_layout();
+        off.monitors[0].enabled = false;
+        let mut pet = pet_on(&off, 1, 500.0, Facing::Right, 0.0, 0.0);
+        pet.pick_up();
+        pet.move_held(500, 1900);
+        pet.throw(&off, (0.0, -4500.0));
+        settle(&mut pet, &off, 5.0);
+        assert!(
+            standing_on(&pet, &off, 1),
+            "passes through a turned-off floor"
+        );
+    }
+
+    #[test]
+    fn high_jump_from_below_lands_on_the_floor_above() {
+        let layout = stacked_layout();
+        let behavior = Behavior {
+            jump_height: 1500.0,
+            ..BEHAVIOR
+        };
+        let mut pet = pet_on(&layout, 1, 500.0, Facing::Right, 0.0, 0.0);
+        pet.behavior = behavior;
+        pet.body.speed = 0.0;
+        pet.jump();
+        run(&mut pet, &layout, 5.0);
+        assert!(standing_on(&pet, &layout, 0));
+
+        // A low jump falls back to its own floor.
+        let mut pet = pet_on(&layout, 1, 500.0, Facing::Right, 0.0, 0.0);
+        pet.body.speed = 0.0;
+        pet.jump();
+        run(&mut pet, &layout, 2.0);
+        assert!(standing_on(&pet, &layout, 1));
+    }
+
+    #[test]
+    fn throw_from_under_a_bridge_carries_over_its_walls() {
+        let layout = bridge_layout();
+        let mut pet = pet_on(&layout, 1, 1000.0, Facing::Right, 0.0, 0.0);
+        pet.pick_up();
+        pet.move_held(1000, 1500);
+        pet.throw(&layout, (600.0, -3500.0));
+        settle(&mut pet, &layout, 6.0);
+        assert!(standing_on(&pet, &layout, 0), "landed on the bridge");
+        assert!(
+            pet.x() > 1400,
+            "past the small monitor's wall, x {}",
+            pet.x()
+        );
+    }
+
+    #[test]
+    fn jump_at_a_wall_carries_onto_a_higher_floor_beyond() {
+        let layout = step_layout();
+        let mut pet = pet_on(&layout, 1, 1960.0, Facing::Left, 0.0, 0.0);
+        pet.behavior.jump_height = 400.0;
+        pet.jump();
+        run(&mut pet, &layout, 3.0);
+        assert!(standing_on(&pet, &layout, 0), "on the higher floor");
+
+        // Too low a jump turns at the wall as usual.
+        let mut pet = pet_on(&layout, 1, 1925.0, Facing::Left, 0.0, 0.0);
+        pet.behavior.jump_height = 100.0;
+        pet.jump();
+        run(&mut pet, &layout, 1.0);
+        assert_eq!(pet.monitor, Some(1));
+        assert_eq!(pet.facing(), Facing::Right);
+    }
+
+    /// Like `step_layout`, but the lower monitor's top is below the higher floor, so a climb
+    /// between them passes a gap that is on no screen.
+    fn gap_layout() -> Layout {
+        use crate::monitors::{Rect, tests::monitor};
+        Layout {
+            monitors: vec![
+                monitor(Rect::new(0, 0, 1920, 1080), 1032, true), // 0: left, higher
+                monitor(Rect::new(1920, 1050, 3840, 2130), 2082, false), // 1: right, lower
+            ],
+        }
+    }
+
+    #[test]
+    fn climb_through_a_gap_waits_out_of_sight_then_walks_in() {
+        let layout = gap_layout();
+        let mut pet = pet_on(&layout, 1, 1950.0, Facing::Left, 0.0, 1.0);
+        run(&mut pet, &layout, 0.5);
+        assert_eq!(pet.pose(), Pose::Climb(Edge::Left));
+        // 1032 px up to the top of its screen at 100 px per second.
+        run(&mut pet, &layout, 10.5);
+        assert!(pet.is_climbing(), "waiting out of sight");
+        assert!(pet.y() + BODY.width <= 1050, "fully above its screen");
+        run(&mut pet, &layout, 2.1);
+        assert!(
+            standing_on(&pet, &layout, 0),
+            "walked onto the higher floor"
+        );
+        assert_eq!(pet.facing(), Facing::Left);
+        assert!(pet.x() < 1920, "coming in from the edge, x {}", pet.x());
+        assert!(pet.x() > 1700, "walked in just now, x {}", pet.x());
+    }
+
+    fn with_base_jump(mut pet: Pet) -> Pet {
+        pet.behavior.base_jump_chance = 1.0;
+        pet
+    }
+
+    #[test]
+    fn base_jump_at_a_wall_climbs_and_leaps_away() {
+        let layout = bridge_layout();
+        // Monitor 2's left side is a wall.
+        let mut pet = with_base_jump(pet_on(&layout, 2, -1890.0, Facing::Left, 0.0, 0.0));
+        run(&mut pet, &layout, 0.5);
+        assert_eq!(pet.pose(), Pose::Climb(Edge::Left));
+        let mut highest = i32::MAX;
+        let mut leapt = false;
+        for _ in 0..2000 {
+            pet.until_turn_check = Duration::from_secs(60);
+            pet.update(Duration::from_millis(10), &layout);
+            highest = highest.min(pet.y());
+            leapt |= pet.thrown;
+            if leapt && !pet.thrown {
+                break;
+            }
+        }
+        assert!(leapt, "leapt off");
+        assert!(
+            highest <= 1032 - 150,
+            "climbed at least 150 px, top {highest}"
+        );
+        assert!(highest >= 0, "stayed below the top of the screen");
+        assert!(standing_on(&pet, &layout, 2), "back on its floor");
+        assert!(
+            pet.x() > -1920 + 50,
+            "pushed away from the wall, x {}",
+            pet.x()
+        );
+    }
+
+    #[test]
+    fn base_jump_at_a_crossing_lands_on_either_side() {
+        let layout = bridge_layout();
+        let mut sides = std::collections::HashSet::new();
+        for seed in 0..12 {
+            let mut pet = with_base_jump(pet_on(&layout, 2, -150.0, Facing::Right, 0.0, 0.0));
+            pet.rng = fastrand::Rng::with_seed(seed);
+            run(&mut pet, &layout, 0.6);
+            assert_eq!(pet.pose(), Pose::Climb(Edge::Right), "climbs the crossing");
+            assert_eq!(pet.x(), -BODY.height, "against the edge");
+            for _ in 0..3000 {
+                pet.until_turn_check = Duration::from_secs(60);
+                pet.update(Duration::from_millis(10), &layout);
+                if !pet.is_climbing() && !pet.thrown {
+                    break;
+                }
+            }
+            assert!(!pet.is_climbing() && !pet.airborne, "landed");
+            sides.insert(pet.monitor);
+        }
+        assert_eq!(sides.len(), 2, "back and across both happen: {sides:?}");
+    }
+
+    #[test]
+    fn gravity_changes_jump_time_not_height() {
+        let timed = |gravity: f32| {
+            let mut pet = pet();
+            pet.behavior.gravity = gravity;
+            pet.jump();
+            let mut steps = 0;
+            let (highest, landed) = fly(&mut pet, 2000, |_, p| {
+                if p.airborne {
+                    steps += 1;
+                }
+            });
+            assert!(landed);
+            (highest, steps)
+        };
+        let (normal_peak, normal_time) = timed(1.0);
+        let (floaty_peak, floaty_time) = timed(0.25);
+        assert!((19..=20).contains(&normal_peak) && (19..=20).contains(&floaty_peak));
+        assert!(
+            floaty_time > normal_time * 3 / 2,
+            "{floaty_time} vs {normal_time}"
+        );
     }
 
     #[test]

@@ -12,14 +12,15 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CS_HREDRAW, CS_VREDRAW, CreateWindowExW, FindWindowExW, HWND_TOPMOST, IDC_ARROW, LoadCursorW,
-    RegisterClassW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos, ULW_ALPHA,
-    UpdateLayeredWindow, WNDCLASSW, WNDPROC, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+    CS_HREDRAW, CS_VREDRAW, CreateWindowExW, FindWindowExW, GWL_EXSTYLE, GetWindowLongPtrW,
+    HWND_TOPMOST, IDC_ARROW, LoadCursorW, RegisterClassW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SetWindowLongPtrW, SetWindowPos, ULW_ALPHA, UpdateLayeredWindow, WNDCLASSW, WNDPROC,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{Error, PCWSTR, Result, w};
 
-use crate::pet::Facing;
+use crate::monitors::Edge;
+use crate::pet::{Facing, Pose};
 use crate::sprite::{Animation, Frame};
 
 /// Window class of every pet window. Other running pets are found by it.
@@ -75,6 +76,20 @@ pub fn other_pets(own: HWND) -> Vec<HWND> {
     found
 }
 
+/// Makes the window ignore the mouse (`true`), so clicks go to whatever is behind it, or
+/// take clicks again (`false`).
+pub fn set_click_through(hwnd: HWND, on: bool) {
+    let flag = WS_EX_TRANSPARENT.0 as isize;
+    // SAFETY: reads and changes the extended style of our own window.
+    unsafe {
+        let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let new = if on { style | flag } else { style & !flag };
+        if new != style {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new);
+        }
+    }
+}
+
 /// Puts the window back on top of other topmost windows, such as the taskbar.
 pub fn raise(hwnd: HWND) {
     // SAFETY: `hwnd` is our live window.
@@ -91,18 +106,30 @@ pub fn raise(hwnd: HWND) {
     }
 }
 
-/// GDI bitmaps for every frame, facing both ways, ready to blit to the window.
+/// The animations for every pose: walking right and left, and climbing a wall on the
+/// right and on the left.
+pub struct Poses<'a> {
+    pub right: &'a Animation,
+    pub left: &'a Animation,
+    pub climb_right: &'a Animation,
+    pub climb_left: &'a Animation,
+}
+
+/// GDI bitmaps for every frame of every pose, ready to blit to the window.
 pub struct Surface {
     dc: HDC,
     original: HGDIOBJ,
     right: Vec<HBITMAP>,
     left: Vec<HBITMAP>,
+    climb_right: Vec<HBITMAP>,
+    climb_left: Vec<HBITMAP>,
+    /// Walking size; climbing swaps width and height.
     width: i32,
     height: i32,
 }
 
 impl Surface {
-    pub fn new(right: &Animation, left: &Animation) -> Result<Self> {
+    pub fn new(poses: &Poses) -> Result<Self> {
         // SAFETY: creates a memory DC compatible with the screen.
         let dc = unsafe { CreateCompatibleDC(None) };
         if dc.is_invalid() {
@@ -113,36 +140,38 @@ impl Surface {
             original: HGDIOBJ::default(),
             right: Vec::new(),
             left: Vec::new(),
-            width: right.width() as i32,
-            height: right.height() as i32,
+            climb_right: Vec::new(),
+            climb_left: Vec::new(),
+            width: poses.right.width() as i32,
+            height: poses.right.height() as i32,
+        };
+        let bitmaps = |animation: &Animation| -> Result<Vec<HBITMAP>> {
+            animation
+                .frames
+                .iter()
+                .map(|f| create_bitmap(dc, f))
+                .collect()
         };
         // On error, `Drop` frees whatever was created so far.
-        surface.right = right
-            .frames
-            .iter()
-            .map(|f| create_bitmap(dc, f))
-            .collect::<Result<_>>()?;
-        surface.left = left
-            .frames
-            .iter()
-            .map(|f| create_bitmap(dc, f))
-            .collect::<Result<_>>()?;
+        surface.right = bitmaps(poses.right)?;
+        surface.left = bitmaps(poses.left)?;
+        surface.climb_right = bitmaps(poses.climb_right)?;
+        surface.climb_left = bitmaps(poses.climb_left)?;
         // SAFETY: selects a bitmap we own; the returned original is restored in `Drop`.
         surface.original = unsafe { SelectObject(dc, surface.right[0].into()) };
         Ok(surface)
     }
 
-    /// Moves the window to (`x`, `y`) and shows `frame` facing the given way.
-    pub fn present(&self, hwnd: HWND, x: i32, y: i32, facing: Facing, frame: usize) -> Result<()> {
-        let bitmaps = match facing {
-            Facing::Right => &self.right,
-            Facing::Left => &self.left,
+    /// Moves the window to (`x`, `y`) and shows `frame` in the given pose.
+    pub fn present(&self, hwnd: HWND, x: i32, y: i32, pose: Pose, frame: usize) -> Result<()> {
+        let (bitmaps, cx, cy) = match pose {
+            Pose::Walk(Facing::Right) => (&self.right, self.width, self.height),
+            Pose::Walk(Facing::Left) => (&self.left, self.width, self.height),
+            Pose::Climb(Edge::Right) => (&self.climb_right, self.height, self.width),
+            Pose::Climb(Edge::Left) => (&self.climb_left, self.height, self.width),
         };
         let position = POINT { x, y };
-        let size = SIZE {
-            cx: self.width,
-            cy: self.height,
-        };
+        let size = SIZE { cx, cy };
         let source = POINT::default();
         let blend = BLENDFUNCTION {
             BlendOp: AC_SRC_OVER as u8,
@@ -175,7 +204,13 @@ impl Drop for Surface {
             if !self.original.is_invalid() {
                 SelectObject(self.dc, self.original);
             }
-            for bitmap in self.right.drain(..).chain(self.left.drain(..)) {
+            let all = self
+                .right
+                .drain(..)
+                .chain(self.left.drain(..))
+                .chain(self.climb_right.drain(..))
+                .chain(self.climb_left.drain(..));
+            for bitmap in all {
                 let _ = DeleteObject(bitmap.into());
             }
             let _ = DeleteDC(self.dc);

@@ -228,22 +228,130 @@ impl Layout {
             .map(|&(i, _)| i)
     }
 
+    /// Allowed monitors other than `index` whose side touches `edge` of monitor `index`.
+    fn beside(&self, index: usize, edge: Edge) -> impl Iterator<Item = (usize, &Monitor)> {
+        let current = self.monitors.get(index);
+        self.monitors.iter().enumerate().filter(move |&(i, m)| {
+            let Some(c) = current else { return false };
+            i != index
+                && m.enabled
+                && match edge {
+                    Edge::Right => (m.bounds.left - c.bounds.right).abs() <= EDGE_TOLERANCE,
+                    Edge::Left => (m.bounds.right - c.bounds.left).abs() <= EDGE_TOLERANCE,
+                }
+        })
+    }
+
     /// The monitor the pet can walk onto past `edge` of monitor `index`: it must be allowed,
     /// touch that edge and have a floor within `max_step` pixels. When several qualify, the closest
     /// floor wins.
     pub fn neighbor(&self, index: usize, edge: Edge, max_step: i32) -> Option<usize> {
+        let floor = self.monitors.get(index)?.floor();
+        self.beside(index, edge)
+            .map(|(i, m)| (i, (m.floor() - floor).abs()))
+            .filter(|&(_, step)| step <= max_step)
+            .min_by_key(|&(_, step)| step)
+            .map(|(i, _)| i)
+    }
+
+    /// The allowed monitor beyond `edge` whose floor is the nearest one below this monitor's
+    /// floor: where a pet stepping off that edge lands.
+    pub fn lower_beside(&self, index: usize, edge: Edge) -> Option<usize> {
+        let floor = self.monitors.get(index)?.floor();
+        self.beside(index, edge)
+            .filter(|(_, m)| m.floor() > floor)
+            .min_by_key(|(_, m)| m.floor())
+            .map(|(i, _)| i)
+    }
+
+    /// The allowed monitor beyond `edge` whose floor is the nearest one above this monitor's
+    /// floor: where a pet climbing that edge gets to.
+    pub fn higher_beside(&self, index: usize, edge: Edge) -> Option<usize> {
+        let floor = self.monitors.get(index)?.floor();
+        self.beside(index, edge)
+            .filter(|(_, m)| m.floor() < floor)
+            .max_by_key(|(_, m)| m.floor())
+            .map(|(i, _)| i)
+    }
+
+    /// The allowed monitor right under monitor `index` (touching its bottom edge) whose
+    /// work area holds the span `left..right`.
+    pub fn below(&self, index: usize, left: i32, right: i32) -> Option<usize> {
         let current = self.monitors.get(index)?;
         self.monitors
             .iter()
             .enumerate()
-            .filter(|&(i, m)| i != index && m.enabled)
-            .filter(|(_, m)| match edge {
-                Edge::Right => (m.bounds.left - current.bounds.right).abs() <= EDGE_TOLERANCE,
-                Edge::Left => (m.bounds.right - current.bounds.left).abs() <= EDGE_TOLERANCE,
+            .filter(|&(i, m)| {
+                i != index
+                    && m.enabled
+                    && (m.bounds.top - current.bounds.bottom).abs() <= EDGE_TOLERANCE
+                    && m.work.left <= left
+                    && right <= m.work.right
             })
-            .map(|(i, m)| (i, (m.floor() - current.floor()).abs()))
-            .filter(|&(_, step)| step <= max_step)
-            .min_by_key(|&(_, step)| step)
+            .min_by_key(|(_, m)| m.floor())
+            .map(|(i, _)| i)
+    }
+
+    /// The allowed monitor right over monitor `index` (touching its top edge) whose work area
+    /// holds the span `left..right`.
+    pub fn above(&self, index: usize, left: i32, right: i32) -> Option<usize> {
+        let current = self.monitors.get(index)?;
+        self.monitors
+            .iter()
+            .enumerate()
+            .filter(|&(i, m)| {
+                i != index
+                    && m.enabled
+                    && (m.bounds.bottom - current.bounds.top).abs() <= EDGE_TOLERANCE
+                    && m.work.left <= left
+                    && right <= m.work.right
+            })
+            .max_by_key(|(_, m)| m.floor())
+            .map(|(i, _)| i)
+    }
+
+    /// For a pet in the air at `edge` of monitor `index` with its feet at `feet_y`: an
+    /// allowed monitor above this one that reaches past that edge, with its floor at or
+    /// below the feet. The pet carries on over that floor instead of meeting a wall.
+    pub fn floor_past_wall(&self, index: usize, edge: Edge, feet_y: i32) -> Option<usize> {
+        let current = self.monitors.get(index)?;
+        let wall = match edge {
+            Edge::Right => current.bounds.right,
+            Edge::Left => current.bounds.left,
+        };
+        self.monitors
+            .iter()
+            .enumerate()
+            .filter(|&(i, m)| {
+                i != index
+                    && m.enabled
+                    && m.bounds.left + EDGE_TOLERANCE < wall
+                    && wall < m.bounds.right - EDGE_TOLERANCE
+                    && m.bounds.bottom <= current.bounds.top + EDGE_TOLERANCE
+                    && m.floor() >= feet_y
+            })
+            .max_by_key(|(_, m)| m.floor())
+            .map(|(i, _)| i)
+    }
+
+    /// The first floor higher than monitor `index`'s floor that a falling pet's feet pass
+    /// while going from `from_y` down to `to_y` at screen column `x`. Only allowed monitors
+    /// count. Floors are one-way: a rising pet passes up through them.
+    pub fn floor_between(&self, index: usize, x: i32, from_y: f32, to_y: f32) -> Option<usize> {
+        let floor = self.monitors.get(index)?.floor();
+        self.monitors
+            .iter()
+            .enumerate()
+            .filter(|&(i, m)| {
+                let y = m.floor() as f32;
+                i != index
+                    && m.enabled
+                    && m.floor() < floor
+                    && (m.work.left..m.work.right).contains(&x)
+                    && from_y < y
+                    && y <= to_y
+            })
+            .min_by_key(|(_, m)| m.floor())
             .map(|(i, _)| i)
     }
 }
@@ -306,6 +414,104 @@ pub mod tests {
                 named(Rect::new(-1920, -114, 0, 1086), 1038, false, 4), // 3: left
             ],
         }
+    }
+
+    /// A primary with a monitor at its left, and a smaller monitor under the middle of it.
+    /// The primary's floor is a bridge over the small monitor.
+    pub fn bridge_layout() -> Layout {
+        Layout {
+            monitors: vec![
+                monitor(Rect::new(0, 0, 1920, 1080), 1032, true), // 0: primary
+                monitor(Rect::new(600, 1080, 1400, 1680), 1640, false), // 1: small, under it
+                monitor(Rect::new(-1920, 0, 0, 1080), 1032, false), // 2: left
+            ],
+        }
+    }
+
+    /// Two monitors of the same size, one on top of the other.
+    pub fn stacked_layout() -> Layout {
+        Layout {
+            monitors: vec![
+                monitor(Rect::new(0, 0, 1920, 1080), 1032, true), // 0: top
+                monitor(Rect::new(0, 1080, 1920, 2160), 2112, false), // 1: bottom
+            ],
+        }
+    }
+
+    /// Two monitors side by side, the right one 300 px lower.
+    pub fn step_layout() -> Layout {
+        Layout {
+            monitors: vec![
+                monitor(Rect::new(0, 0, 1920, 1080), 1032, true), // 0: left, higher
+                monitor(Rect::new(1920, 300, 3840, 1380), 1332, false), // 1: right, lower
+            ],
+        }
+    }
+
+    #[test]
+    fn monitors_below_and_above_hold_the_span() {
+        let layout = bridge_layout();
+        assert_eq!(layout.below(0, 600, 700), Some(1));
+        assert_eq!(layout.below(0, 599, 700), None, "partly over it");
+        assert_eq!(layout.below(0, 1300, 1400), Some(1));
+        assert_eq!(layout.below(2, -500, -400), None);
+        assert_eq!(layout.above(1, 1300, 1400), Some(0));
+        assert_eq!(layout.above(0, 0, 100), None);
+
+        let mut off = bridge_layout();
+        off.monitors[1].enabled = false;
+        assert_eq!(off.below(0, 600, 700), None, "turned off");
+    }
+
+    #[test]
+    fn floors_beside_a_wall() {
+        let layout = step_layout();
+        assert_eq!(layout.neighbor(0, Edge::Right, 64), None, "too big a step");
+        assert_eq!(layout.lower_beside(0, Edge::Right), Some(1));
+        assert_eq!(layout.higher_beside(0, Edge::Right), None);
+        assert_eq!(layout.higher_beside(1, Edge::Left), Some(0));
+        assert_eq!(layout.lower_beside(1, Edge::Left), None);
+    }
+
+    #[test]
+    fn floor_past_wall_only_where_a_monitor_above_reaches_past_it() {
+        let layout = bridge_layout();
+        // The small monitor's walls are inside the primary: above its floor, no wall.
+        assert_eq!(layout.floor_past_wall(1, Edge::Right, 900), Some(0));
+        assert_eq!(layout.floor_past_wall(1, Edge::Left, 900), Some(0));
+        assert_eq!(
+            layout.floor_past_wall(1, Edge::Right, 1200),
+            None,
+            "below it"
+        );
+        // Same-size stacked monitors share their walls.
+        assert_eq!(stacked_layout().floor_past_wall(1, Edge::Right, 500), None);
+    }
+
+    #[test]
+    fn falling_feet_land_on_the_first_higher_floor() {
+        let layout = stacked_layout();
+        assert_eq!(layout.floor_between(1, 500, 1000.0, 1040.0), Some(0));
+        assert_eq!(
+            layout.floor_between(1, 500, 1032.0, 1040.0),
+            None,
+            "starts on it"
+        );
+        assert_eq!(
+            layout.floor_between(1, 500, 1040.0, 1100.0),
+            None,
+            "below it"
+        );
+        assert_eq!(
+            layout.floor_between(0, 500, 2000.0, 2200.0),
+            None,
+            "only higher floors"
+        );
+        assert_eq!(
+            layout.floor_between(1, 5000, 1000.0, 1040.0),
+            None,
+            "not over it"
+        );
     }
 
     #[test]

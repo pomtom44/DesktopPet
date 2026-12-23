@@ -7,13 +7,14 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::HWND;
 use windows::core::Result;
 
+use crate::autostart;
 use crate::library::{self, DEFAULT_PET, LoadedPet, PetEntry};
 use crate::logfile;
 use crate::monitors::{Layout, Monitor, MonitorRef};
 use crate::pet::{Behavior, Body, Pet};
 use crate::settings::{LastSpot, Settings, StartSpot};
 use crate::sprite::Animation;
-use crate::window::{self, Surface};
+use crate::window::{self, Poses, Surface};
 
 /// Longest step simulated in one tick, so the pet does not jump after sleep or a blocked loop.
 const MAX_STEP: Duration = Duration::from_millis(100);
@@ -25,14 +26,15 @@ const THROW_WINDOW: Duration = Duration::from_millis(50);
 const STILL_BEFORE_DROP: Duration = Duration::from_millis(80);
 /// Slower than this, in pixels per second, letting go is a plain drop.
 const MIN_THROW_SPEED: f32 = 300.0;
-/// Fastest throw, in pixels per second.
+/// Fastest throw at the default strength, in pixels per second. Scales with the strength.
 const MAX_THROW_SPEED: f32 = 2000.0;
-/// Share of the cursor's speed the pet leaves with. Below 1, so a flick feels like a toss.
+/// Default share of the cursor's speed the pet leaves with (`throw_strength` 70). Below 1,
+/// so a flick feels like a toss.
 const THROW_SCALE: f32 = 0.7;
 
 /// The throw speed from recent cursor positions: the movement over the last
-/// [`THROW_WINDOW`], or nothing when too slow or too few samples.
-fn throw_velocity(samples: &VecDeque<(Instant, (i32, i32))>) -> (f32, f32) {
+/// [`THROW_WINDOW`] times `scale`, or nothing when too slow or too few samples.
+fn throw_velocity(samples: &VecDeque<(Instant, (i32, i32))>, scale: f32) -> (f32, f32) {
     let (Some(&(t1, p1)), Some(&(t0, p0))) = (samples.back(), samples.front()) else {
         return (0.0, 0.0);
     };
@@ -45,8 +47,9 @@ fn throw_velocity(samples: &VecDeque<(Instant, (i32, i32))>) -> (f32, f32) {
     if speed < MIN_THROW_SPEED {
         return (0.0, 0.0);
     }
-    let scaled = speed * THROW_SCALE;
-    let factor = THROW_SCALE * (MAX_THROW_SPEED / scaled).min(1.0);
+    let scaled = speed * scale;
+    let max = MAX_THROW_SPEED * scale / THROW_SCALE;
+    let factor = scale * (max / scaled).min(1.0);
     (v.0 * factor, v.1 * factor)
 }
 
@@ -62,8 +65,16 @@ struct Sprite {
 
 impl Sprite {
     fn new(loaded: &LoadedPet) -> std::result::Result<Self, String> {
-        let surface = Surface::new(&loaded.right, &loaded.left)
-            .map_err(|e| format!("could not create the pet graphics: {e}"))?;
+        // Climbing uses the walk animation turned on its side, feet against the wall.
+        let climb_right = loaded.right.rotated_anticlockwise();
+        let climb_left = climb_right.mirrored();
+        let surface = Surface::new(&Poses {
+            right: &loaded.right,
+            left: &loaded.left,
+            climb_right: &climb_right,
+            climb_left: &climb_left,
+        })
+        .map_err(|e| format!("could not create the pet graphics: {e}"))?;
         Ok(Self {
             animation: loaded.right.clone(),
             surface,
@@ -79,6 +90,11 @@ fn behavior_of(settings: &Settings) -> Behavior {
         bounce: settings.bounce,
         turn_min_secs: settings.turn_min_secs,
         turn_max_secs: settings.turn_max_secs,
+        turn_chance: settings.turn_chance as f32 / 100.0,
+        base_jump_chance: settings.base_jump_chance as f32 / 100.0,
+        gravity: settings.gravity as f32 / 100.0,
+        fall_chance: settings.fall_chance as f32 / 100.0,
+        climb_chance: settings.climb_chance as f32 / 100.0,
     }
 }
 
@@ -191,6 +207,12 @@ impl App {
         };
         app.present()
             .map_err(|e| format!("Could not show the pet window: {e}"))?;
+        if app.settings.start_with_windows
+            && let Err(e) = autostart::enable()
+        {
+            // Points the entry at this EXE, in case it moved.
+            logfile::write(&e);
+        }
         // Writes the file on first launch, and adds settings new in this version.
         app.save_settings();
         for problem in &problems {
@@ -212,10 +234,10 @@ impl App {
         )
     }
 
-    /// Left button pressed on the pet at screen point `cursor`: jumps now, and starts
-    /// watching for a drag.
+    /// Left button pressed on the pet at screen point `cursor`: the pet holds still, and
+    /// the press becomes a drag once the cursor moves. A click jumps on release.
     pub fn press(&mut self, cursor: (i32, i32)) {
-        self.pet.jump();
+        self.pet.set_paused(true);
         self.press = Some(Press {
             start: cursor,
             grab: (cursor.0 - self.pet.x(), cursor.1 - self.pet.y()),
@@ -263,11 +285,14 @@ impl App {
         let _ = self.present();
     }
 
-    /// The button was released, or the mouse capture was lost. Drops a held pet.
+    /// The button was released. Drops or throws a held pet; a click without a drag jumps.
     pub fn release(&mut self) {
-        if let Some(press) = self.press.take()
-            && press.dragging
-        {
+        self.pet.set_paused(false);
+        let Some(press) = self.press.take() else {
+            self.resume();
+            return;
+        };
+        if press.dragging {
             // Holding still before letting go is a plain drop, not a throw.
             let stale = press
                 .trail
@@ -276,10 +301,12 @@ impl App {
             let velocity = if stale {
                 (0.0, 0.0)
             } else {
-                throw_velocity(&press.trail)
+                throw_velocity(&press.trail, self.settings.throw_strength as f32 / 100.0)
             };
             self.pet.throw(&self.layout, velocity);
             let _ = self.present();
+        } else {
+            self.pet.jump();
         }
         self.resume();
     }
@@ -381,6 +408,11 @@ impl App {
     /// Applies settings from the Settings window and saves them. If the chosen pet cannot be
     /// loaded, nothing changes.
     pub fn apply_settings(&mut self, new: Settings) -> std::result::Result<(), String> {
+        if new.start_with_windows && !self.settings.start_with_windows {
+            autostart::enable()?;
+        } else if !new.start_with_windows && self.settings.start_with_windows {
+            autostart::disable();
+        }
         if !new.random
             && let Some(id) = new.pet.as_deref()
             && id != self.pets[self.current].id
@@ -403,6 +435,13 @@ impl App {
         }
         self.save_settings();
         Ok(())
+    }
+
+    /// Turns click-through on or off and saves it. The window style and tray icon are the
+    /// caller's job.
+    pub fn set_click_through(&mut self, on: bool) {
+        self.settings.click_through = on;
+        self.save_settings();
     }
 
     /// Saves settings. A failure is only logged: the app works the same without the file.
@@ -458,8 +497,8 @@ impl App {
         if turned && self.settings.random {
             self.switch_to_random_pet();
         }
-        // A held pet keeps still, frame and all.
-        if !self.pet.is_held() {
+        // A held or pressed pet keeps still, frame and all.
+        if !self.pet.is_held() && self.press.is_none() {
             self.advance_frame(dt);
         }
         // A failed redraw is skipped; the next tick tries again.
@@ -501,7 +540,7 @@ impl App {
             self.hwnd,
             self.pet.x(),
             self.pet.y(),
-            self.pet.facing(),
+            self.pet.pose(),
             self.frame,
         )
     }
@@ -538,7 +577,7 @@ mod tests {
 
     #[test]
     fn throw_speed_comes_from_recent_movement() {
-        let (vx, vy) = throw_velocity(&trail(&[(0, (0, 0)), (50, (50, -25))]));
+        let (vx, vy) = throw_velocity(&trail(&[(0, (0, 0)), (50, (50, -25))]), THROW_SCALE);
         assert!(
             (vx - 1000.0 * THROW_SCALE).abs() < 1.0 && (vy + 500.0 * THROW_SCALE).abs() < 1.0,
             "{vx} {vy}"
@@ -548,19 +587,34 @@ mod tests {
     #[test]
     fn slow_or_short_movement_is_a_drop() {
         assert_eq!(
-            throw_velocity(&trail(&[(0, (0, 0)), (80, (5, 5))])),
+            throw_velocity(&trail(&[(0, (0, 0)), (80, (5, 5))]), THROW_SCALE),
             (0.0, 0.0)
         );
         assert_eq!(
-            throw_velocity(&trail(&[(0, (0, 0)), (5, (50, 0))])),
+            throw_velocity(&trail(&[(0, (0, 0)), (5, (50, 0))]), THROW_SCALE),
             (0.0, 0.0)
         );
-        assert_eq!(throw_velocity(&trail(&[(0, (0, 0))])), (0.0, 0.0));
+        assert_eq!(
+            throw_velocity(&trail(&[(0, (0, 0))]), THROW_SCALE),
+            (0.0, 0.0)
+        );
     }
 
     #[test]
     fn throw_speed_is_capped() {
-        let (vx, vy) = throw_velocity(&trail(&[(0, (0, 0)), (20, (4000, 0))]));
+        let (vx, vy) = throw_velocity(&trail(&[(0, (0, 0)), (20, (4000, 0))]), THROW_SCALE);
         assert!((vx - MAX_THROW_SPEED).abs() < 1.0 && vy.abs() < 0.001);
+    }
+
+    #[test]
+    fn throw_strength_scales_speed_and_cap() {
+        let slow = trail(&[(0, (0, 0)), (50, (50, 0))]);
+        let (weak, _) = throw_velocity(&slow, 0.35);
+        let (strong, _) = throw_velocity(&slow, 1.4);
+        assert!((weak - 350.0).abs() < 1.0, "{weak}");
+        assert!((strong - 1400.0).abs() < 1.0, "{strong}");
+        let fast = trail(&[(0, (0, 0)), (20, (4000, 0))]);
+        let (capped, _) = throw_velocity(&fast, 1.4);
+        assert!((capped - 2.0 * MAX_THROW_SPEED).abs() < 1.0, "{capped}");
     }
 }

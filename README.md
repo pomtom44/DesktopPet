@@ -26,16 +26,32 @@ Version 2 is a rewrite in Rust. It replaces the Python version (V1 to V9).
   that are turned off. Those walls go all the way up; the top of the screen is open. It
   bounces on landing (can be turned off), slides to a stop and walks on.
 - Clicks while it falls or flies work as double jumps.
+- Falls and climbs at the edges of floors. An edge is a wall, or an end of a floor that passes
+  over a lower monitor, like a bridge. At an edge with a lower monitor below or beside it the
+  pet may step off and fall onto it (10% chance each time). At a wall with a higher floor above
+  or beyond it, it may climb up (25% chance each time). It never falls from the middle of a
+  floor, never climbs down, and never uses a turned-off monitor. If the higher floor is across a
+  gap between screens, it climbs out of sight, waits a second or two, then walks in from the edge.
+- Base jump: at a wall or a crossing to another monitor, the pet sometimes climbs a random
+  height up the edge and leaps off, falling back down in an arc (5% chance each time).
+- Throws and jumps that come down onto a higher floor land there. Floors are one-way: the pet
+  passes up through them.
+- Click-through: the pet ignores the mouse, so clicks go to whatever is behind it. Turn it on
+  in the right-click menu or Settings. While it is on, an icon in the notification area (next
+  to the clock) opens the same menu, where you can turn it off again.
+- Start with Windows: a Settings checkbox that starts the pet when you sign in.
+- A click jumps when you let go. While the button is down the pet holds still, so a drag
+  starts cleanly.
 - Monitor picker in Settings: a picture of your monitors as Windows arranges them, with the
   taskbar and the pet's position. Click a monitor (or Tab to it and press Space) to allow or
   block the pet there. **Identify** shows each display's number on the real screens.
   A turned-off monitor is a wall. At least one monitor stays on.
 - Random mode: changes to a random pet each time it turns around at random.
 - Follows display and taskbar changes while running.
-- Right-click menu: Random, pick a pet, Settings..., Quit. When more than one copy of
+- Right-click menu: Random, pick a pet, Click-through, Settings..., Quit. When more than one copy of
   DesktopPet runs, **Quit all** closes every pet at once.
 - Settings window: pet (or Random), jump height and mode, double jump, bounce, turn timing,
-  monitors, start spot, update checks, Open pets folder, Reload pets, Identify, Check now,
+  fall, climb and turn chances, throw strength, gravity, base jump chance, Start with Windows, click-through, monitors, start spot, update checks, Open pets folder, Reload pets, Identify, Check now,
   GitHub page.
   `DesktopPet.exe --settings` opens it at launch.
 - Remembers the chosen pet and Random mode between launches, in `settings.toml` next to the EXE.
@@ -50,11 +66,19 @@ You can also edit the file by hand while the app is closed.
 |---|---|---|
 | `pet` | duck | Selected pet: the folder name in the pets folder |
 | `random` | `false` | Change to a random pet on each random turn |
-| `jump_height` | `20` | Jump height in pixels, or the most in dynamic mode. 0 turns jumping off. No upper limit |
-| `jump_mode` | `"static"` | `"static"`: every jump is `jump_height`. `"dynamic"`: a random height, 10% to 100% of `jump_height` |
+| `jump_height` | `150` | Jump height in pixels, or the most in dynamic mode. 0 turns jumping off. No upper limit |
+| `jump_mode` | `"dynamic"` | `"static"`: every jump is `jump_height`. `"dynamic"`: a random height, 10% to 100% of `jump_height` |
 | `double_jump` | `true` | Click in mid-air to jump again from the current height |
 | `bounce` | `true` | A thrown or dropped pet bounces when it lands |
 | `turn_min_secs`, `turn_max_secs` | `10`, `30` | Seconds between chances for a random turn |
+| `turn_chance` | `50` | Percent chance of turning at each random roll. 0 never turns at random |
+| `throw_strength` | `70` | Percent of the cursor's speed a thrown pet leaves with (10 to 200) |
+| `start_with_windows` | `false` | Start the pet when you sign in to Windows |
+| `click_through` | `false` | The pet ignores the mouse. Its menu is then on a notification-area icon |
+| `gravity` | `100` | Gravity for jumps, throws and falls, in percent of normal (25 to 400). Jump height stays the same |
+| `base_jump_chance` | `5` | Percent chance of a base jump at each wall or crossing. 0 turns base jumps off |
+| `fall_chance` | `10` | Percent chance of falling at each edge with a lower monitor below or beside it. 0 turns falling off |
+| `climb_chance` | `25` | Percent chance of climbing at each wall with a higher floor above or beyond it. 0 turns climbing off |
 | `auto_update` | `true` | Check GitHub for new 2.x versions |
 | `update_hours` | `4` | Hours between update checks (1 to 168) |
 | `skipped_version` | none | A version you chose to skip |
@@ -159,11 +183,13 @@ assets/
   pets/<name>/      Starter pets, written to the pets folder on first launch
 src/main.rs         Entry point, message loop, right-click menu
 src/app.rs          App state and per-tick update
-src/pet.rs          Walking, turning, monitor crossing, jumps, drops and throws
+src/pet.rs          Walking, turning, monitor crossing, falls, climbs, jumps, drops and throws
 src/library.rs      Pets folder: starter pets, pet.toml, loading
 src/logfile.rs      DesktopPet.log
 src/settings.rs     settings.toml: choices saved between launches
 src/settings_window.rs  Settings window
+src/tray.rs         Notification-area icon while click-through is on
+src/autostart.rs    Start with Windows (the current user's Run key)
 src/monitor_map.rs  Monitor picture in Settings
 src/identify.rs     Display numbers shown by Identify
 src/updater.rs      Update check, download, hash check, EXE swap

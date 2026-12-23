@@ -19,15 +19,16 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::WindowsAndMessaging::{
-    BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CB_ADDSTRING,
-    CB_GETCURSEL, CB_RESETCONTENT, CB_SETCURSEL, CBS_DROPDOWNLIST, CreateWindowExW, DefWindowProcW,
-    DestroyWindow, ES_AUTOHSCROLL, ES_NUMBER, GetCursorPos, GetWindowTextLengthW, GetWindowTextW,
-    HMENU, IDC_ARROW, IDCANCEL, IDOK, IsDialogMessageW, LoadCursorW, MB_ICONWARNING, MB_OK, MSG,
-    MessageBoxW, NONCLIENTMETRICSW, RegisterClassW, SPI_GETNONCLIENTMETRICS, SW_SHOW, SWP_NOZORDER,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SendMessageW, SetForegroundWindow, SetWindowPos,
-    ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_SETFONT,
-    WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_EX_CONTROLPARENT,
-    WS_EX_DLGMODALFRAME, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_GROUPBOX, BS_PUSHBUTTON,
+    CB_ADDSTRING, CB_GETCURSEL, CB_RESETCONTENT, CB_SETCURSEL, CBS_DROPDOWNLIST, CreateWindowExW,
+    DefWindowProcW, DestroyWindow, ES_AUTOHSCROLL, ES_NUMBER, GetCursorPos, GetWindowTextLengthW,
+    GetWindowTextW, HMENU, IDC_ARROW, IDCANCEL, IDOK, IsDialogMessageW, LoadCursorW,
+    MB_ICONWARNING, MB_OK, MSG, MessageBoxW, NONCLIENTMETRICSW, RegisterClassW,
+    SPI_GETNONCLIENTMETRICS, SW_SHOW, SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    SendMessageW, SetForegroundWindow, SetWindowPos, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE,
+    WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_SETFONT, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD,
+    WS_EX_CLIENTEDGE, WS_EX_CONTROLPARENT, WS_EX_DLGMODALFRAME, WS_OVERLAPPED, WS_SYSMENU,
+    WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
@@ -74,6 +75,14 @@ const ID_MAP: i32 = 113;
 const ID_START: i32 = 114;
 const ID_IDENTIFY: i32 = 115;
 const ID_BOUNCE: i32 = 116;
+const ID_FALL: i32 = 117;
+const ID_CLIMB: i32 = 118;
+const ID_TURN_CHANCE: i32 = 119;
+const ID_THROW: i32 = 120;
+const ID_AUTOSTART: i32 = 121;
+const ID_CLICK_THROUGH: i32 = 122;
+const ID_GRAVITY: i32 = 123;
+const ID_BASE_JUMP: i32 = 124;
 
 /// Start spot dropdown entries, in order.
 const START_SPOTS: [(StartSpot, &str); 2] = [
@@ -87,9 +96,32 @@ const JUMP_MODES: [(JumpMode, &str); 2] = [
     (JumpMode::Dynamic, "Random, up to this"),
 ];
 
-/// Client area size at 96 DPI.
-const CLIENT_WIDTH: i32 = 360;
-const CLIENT_HEIGHT: i32 = 570;
+/// Layout at 96 DPI. Sections are labelled boxes stacked down the window. Inside them,
+/// fields sit on a two-column grid: label, number field, unit.
+const CLIENT_WIDTH: i32 = 440;
+const GROUP_X: i32 = 12;
+const GROUP_W: i32 = CLIENT_WIDTH - 2 * GROUP_X;
+/// Left and right edges of the controls inside a box.
+const COL0: i32 = 24;
+const INNER_RIGHT: i32 = CLIENT_WIDTH - 24;
+const COL1: i32 = 232;
+const LABEL_W: i32 = 104;
+const FIELD_W: i32 = 52;
+const UNIT_W: i32 = 20;
+/// Where the first field of a row starts: after column 0's label.
+const FIELD0: i32 = COL0 + LABEL_W + 4;
+const BUTTON_W: i32 = 100;
+/// Distance between rows, and from a box's top edge to its first row.
+const ROW: i32 = 30;
+const GROUP_PAD_TOP: i32 = 22;
+const MAP_H: i32 = 120;
+/// Top of each box, and the client height.
+const PET_TOP: i32 = 8;
+const JUMP_TOP: i32 = PET_TOP + GROUP_PAD_TOP + ROW + 38 + 6;
+const WANDER_TOP: i32 = JUMP_TOP + GROUP_PAD_TOP + 2 * ROW + 34 + 6;
+const MONITOR_TOP: i32 = WANDER_TOP + GROUP_PAD_TOP + 2 * ROW + 34 + 6;
+const APP_TOP: i32 = MONITOR_TOP + GROUP_PAD_TOP + MAP_H + 30 + 38 + 6;
+const CLIENT_HEIGHT: i32 = APP_TOP + GROUP_PAD_TOP + 2 * ROW + 36 + 48;
 
 struct State {
     hwnd: HWND,
@@ -100,6 +132,14 @@ struct State {
     bounce: HWND,
     turn_min: HWND,
     turn_max: HWND,
+    fall: HWND,
+    climb: HWND,
+    turn_chance: HWND,
+    throw: HWND,
+    gravity: HWND,
+    base_jump: HWND,
+    autostart: HWND,
+    click_through: HWND,
     auto_update: HWND,
     update_hours: HWND,
     start: HWND,
@@ -169,6 +209,14 @@ struct Controls {
     bounce: HWND,
     turn_min: HWND,
     turn_max: HWND,
+    fall: HWND,
+    climb: HWND,
+    turn_chance: HWND,
+    throw: HWND,
+    gravity: HWND,
+    base_jump: HWND,
+    autostart: HWND,
+    click_through: HWND,
     auto_update: HWND,
     update_hours: HWND,
     start: HWND,
@@ -227,6 +275,14 @@ fn create(form: &Form, handlers: Handlers) -> windows::core::Result<()> {
             bounce: controls.bounce,
             turn_min: controls.turn_min,
             turn_max: controls.turn_max,
+            fall: controls.fall,
+            climb: controls.climb,
+            turn_chance: controls.turn_chance,
+            throw: controls.throw,
+            gravity: controls.gravity,
+            base_jump: controls.base_jump,
+            autostart: controls.autostart,
+            click_through: controls.click_through,
             auto_update: controls.auto_update,
             update_hours: controls.update_hours,
             start: controls.start,
@@ -351,18 +407,187 @@ impl Builder {
         );
     }
 
+    /// A labelled box around a group of controls. Created after the controls it surrounds,
+    /// so it sits below them and never takes the focus.
+    fn group(&self, text: &str, (x, y, w, h): (i32, i32, i32, i32)) {
+        self.control(
+            w!("BUTTON"),
+            text,
+            WINDOW_STYLE(BS_GROUPBOX as u32),
+            WINDOW_EX_STYLE(0),
+            -1,
+            (x, y, w, h),
+        );
+    }
+
+    /// A number field in grid column 0 or 1 of a row, with its label before it and its unit
+    /// after it.
+    fn field(&self, column: i32, row: i32, label: &str, unit: &str, id: i32, value: &str) -> HWND {
+        let x = if column == 0 { COL0 } else { COL1 };
+        self.label(label, x, row, LABEL_W);
+        let field = self.number(id, value, x + LABEL_W + 4, row, FIELD_W);
+        self.label(unit, x + LABEL_W + 8 + FIELD_W, row, UNIT_W);
+        field
+    }
+
+    /// Pet dropdown and the pets folder buttons. Returns the dropdown.
+    fn add_pet_section(&self, form: &Form, top: i32) -> HWND {
+        let row = top + GROUP_PAD_TOP;
+        self.label("Pet", COL0, row, LABEL_W);
+        let pet = self.control(
+            w!("COMBOBOX"),
+            "",
+            WS_TABSTOP | WS_VSCROLL | WINDOW_STYLE(CBS_DROPDOWNLIST as u32),
+            WINDOW_EX_STYLE(0),
+            ID_PET,
+            (FIELD0, row, INNER_RIGHT - FIELD0, 240),
+        );
+        let selected = (!form.settings.random).then_some(form.current_pet.as_str());
+        fill_pets(pet, &form.pets, selected);
+        let push = BS_PUSHBUTTON as u32;
+        let half = (INNER_RIGHT - FIELD0 - 8) / 2;
+        self.button(
+            "Open pets folder",
+            push,
+            ID_OPEN_FOLDER,
+            FIELD0,
+            row + ROW,
+            half,
+        );
+        self.button(
+            "Reload pets",
+            push,
+            ID_RELOAD,
+            INNER_RIGHT - half,
+            row + ROW,
+            half,
+        );
+        self.group("Pets", (GROUP_X, top, GROUP_W, GROUP_PAD_TOP + ROW + 38));
+        pet
+    }
+
+    /// Jump height and mode, double jump, bounce, throw strength and gravity.
+    /// Returns `[jump, jump_mode, double_jump, bounce, throw, gravity]`.
+    fn add_jump_section(&self, settings: &Settings, top: i32) -> [HWND; 6] {
+        let row = top + GROUP_PAD_TOP;
+        let jump_text = (settings.jump_height.round() as u32).to_string();
+        let jump = self.field(0, row, "Jump (0 = off)", "px", ID_JUMP, &jump_text);
+        let jump_mode = self.control(
+            w!("COMBOBOX"),
+            "",
+            WS_TABSTOP | WINDOW_STYLE(CBS_DROPDOWNLIST as u32),
+            WINDOW_EX_STYLE(0),
+            ID_JUMP_MODE,
+            (COL1, row, INNER_RIGHT - COL1, 120),
+        );
+        fill_jump_modes(jump_mode, settings.jump_mode);
+        let double_jump = self.checkbox(
+            "Double jump (click in mid-air)",
+            ID_DOUBLE_JUMP,
+            settings.double_jump,
+            (COL0, row + ROW, COL1 - COL0 - 8),
+        );
+        let bounce = self.checkbox(
+            "Bounce when it lands",
+            ID_BOUNCE,
+            settings.bounce,
+            (COL1, row + ROW, INNER_RIGHT - COL1),
+        );
+        let throw = self.field(
+            0,
+            row + 2 * ROW,
+            "Throw strength",
+            "%",
+            ID_THROW,
+            &settings.throw_strength.to_string(),
+        );
+        let gravity = self.field(
+            1,
+            row + 2 * ROW,
+            "Gravity",
+            "%",
+            ID_GRAVITY,
+            &settings.gravity.to_string(),
+        );
+        self.group(
+            "Jumping and throwing",
+            (GROUP_X, top, GROUP_W, GROUP_PAD_TOP + 2 * ROW + 34),
+        );
+        [jump, jump_mode, double_jump, bounce, throw, gravity]
+    }
+
+    /// Turn timing and the turn, base jump, fall and climb chances.
+    /// Returns `[turn_min, turn_max, turn_chance, base_jump, fall, climb]`.
+    fn add_wander_section(&self, settings: &Settings, top: i32) -> [HWND; 6] {
+        let row = top + GROUP_PAD_TOP;
+        let turn_min = self.field(
+            0,
+            row,
+            "Turn every",
+            "to",
+            ID_TURN_MIN,
+            &settings.turn_min_secs.to_string(),
+        );
+        let max_x = FIELD0 + FIELD_W + 8 + UNIT_W;
+        let turn_max = self.number(
+            ID_TURN_MAX,
+            &settings.turn_max_secs.to_string(),
+            max_x,
+            row,
+            FIELD_W,
+        );
+        self.label("seconds", max_x + FIELD_W + 4, row, 80);
+        let turn_chance = self.field(
+            0,
+            row + ROW,
+            "Turn chance",
+            "%",
+            ID_TURN_CHANCE,
+            &settings.turn_chance.to_string(),
+        );
+        let base_jump = self.field(
+            1,
+            row + ROW,
+            "Base jump",
+            "%",
+            ID_BASE_JUMP,
+            &settings.base_jump_chance.to_string(),
+        );
+        let fall = self.field(
+            0,
+            row + 2 * ROW,
+            "Fall chance",
+            "%",
+            ID_FALL,
+            &settings.fall_chance.to_string(),
+        );
+        let climb = self.field(
+            1,
+            row + 2 * ROW,
+            "Climb chance",
+            "%",
+            ID_CLIMB,
+            &settings.climb_chance.to_string(),
+        );
+        self.group(
+            "Wandering",
+            (GROUP_X, top, GROUP_W, GROUP_PAD_TOP + 2 * ROW + 34),
+        );
+        [turn_min, turn_max, turn_chance, base_jump, fall, climb]
+    }
+
     /// The monitor picture, its detail line, the start spot and Identify.
     /// Returns the start spot dropdown.
-    fn add_monitor_section(&self, form: &Form) -> HWND {
+    fn add_monitor_section(&self, form: &Form, top: i32) -> HWND {
         let settings = &form.settings;
-        self.label("Monitors the pet may use", 16, 198, 328);
+        let map_top = top + GROUP_PAD_TOP;
         let map = self.control(
             monitor_map::CLASS_NAME,
             "",
             WS_TABSTOP,
             WINDOW_EX_STYLE(0),
             ID_MAP,
-            (16, 222, 328, 150),
+            (COL0, map_top, INNER_RIGHT - COL0, MAP_H),
         );
         let status = self.control(
             w!("STATIC"),
@@ -370,7 +595,7 @@ impl Builder {
             WINDOW_STYLE(0),
             WINDOW_EX_STYLE(0),
             -1,
-            (16, 376, 328, 20),
+            (COL0, map_top + MAP_H + 4, INNER_RIGHT - COL0, 20),
         );
         monitor_map::init(
             map,
@@ -380,14 +605,15 @@ impl Builder {
             self.font,
         );
 
-        self.label("Start on", 16, 404, 130);
+        let row = map_top + MAP_H + 30;
+        self.label("Start on", COL0, row, LABEL_W);
         let start = self.control(
             w!("COMBOBOX"),
             "",
             WS_TABSTOP | WINDOW_STYLE(CBS_DROPDOWNLIST as u32),
             WINDOW_EX_STYLE(0),
             ID_START,
-            (150, 404, 112, 120),
+            (FIELD0, row, 150, 120),
         );
         fill_combo(
             start,
@@ -397,96 +623,104 @@ impl Builder {
                 .position(|(spot, _)| *spot == settings.start)
                 .unwrap_or(0),
         );
-        self.button("Identify", BS_PUSHBUTTON as u32, ID_IDENTIFY, 268, 402, 76);
+        self.button(
+            "Identify",
+            BS_PUSHBUTTON as u32,
+            ID_IDENTIFY,
+            INNER_RIGHT - BUTTON_W,
+            row - 2,
+            BUTTON_W,
+        );
+        self.group(
+            "Monitors the pet may use",
+            (GROUP_X, top, GROUP_W, row + 38 - top),
+        );
         start
+    }
+
+    /// Start with Windows, click-through, update checks, version and GitHub.
+    /// Returns `[autostart, click_through, auto_update, update_hours]`.
+    fn add_app_section(&self, settings: &Settings, top: i32) -> [HWND; 4] {
+        let row = top + GROUP_PAD_TOP;
+        let autostart = self.checkbox(
+            "Start with Windows",
+            ID_AUTOSTART,
+            settings.start_with_windows,
+            (COL0, row, COL1 - COL0 - 8),
+        );
+        let click_through = self.checkbox(
+            "Click-through (tray menu)",
+            ID_CLICK_THROUGH,
+            settings.click_through,
+            (COL1, row, INNER_RIGHT - COL1),
+        );
+        let auto_update = self.checkbox(
+            "Updates every",
+            ID_AUTO_UPDATE,
+            settings.auto_update,
+            (COL0, row + ROW, LABEL_W),
+        );
+        let update_hours = self.number(
+            ID_UPDATE_HOURS,
+            &settings.update_hours.to_string(),
+            FIELD0,
+            row + ROW,
+            FIELD_W,
+        );
+        self.label("hours", FIELD0 + FIELD_W + 4, row + ROW, 60);
+        let push = BS_PUSHBUTTON as u32;
+        let button_x = INNER_RIGHT - BUTTON_W;
+        self.button(
+            "Check now",
+            push,
+            ID_CHECK_NOW,
+            button_x,
+            row + ROW - 2,
+            BUTTON_W,
+        );
+        let version = format!("Version {}", crate::updater::CURRENT_VERSION);
+        self.label(&version, COL0, row + 2 * ROW, 200);
+        self.button(
+            "GitHub page",
+            push,
+            ID_GITHUB,
+            button_x,
+            row + 2 * ROW - 2,
+            BUTTON_W,
+        );
+        self.group("App", (GROUP_X, top, GROUP_W, GROUP_PAD_TOP + 2 * ROW + 36));
+        [autostart, click_through, auto_update, update_hours]
     }
 
     /// Lays out the whole form. Creation order is the Tab order.
     fn add_controls(&self, form: &Form) -> Controls {
         let settings = &form.settings;
+        let pet = self.add_pet_section(form, PET_TOP);
+        let [jump, jump_mode, double_jump, bounce, throw, gravity] =
+            self.add_jump_section(settings, JUMP_TOP);
+        let [turn_min, turn_max, turn_chance, base_jump, fall, climb] =
+            self.add_wander_section(settings, WANDER_TOP);
+        let start = self.add_monitor_section(form, MONITOR_TOP);
+        let [autostart, click_through, auto_update, update_hours] =
+            self.add_app_section(settings, APP_TOP);
 
-        self.label("Pet", 16, 16, 120);
-        let pet = self.control(
-            w!("COMBOBOX"),
-            "",
-            WS_TABSTOP | WS_VSCROLL | WINDOW_STYLE(CBS_DROPDOWNLIST as u32),
-            WINDOW_EX_STYLE(0),
-            ID_PET,
-            (150, 16, 194, 240),
+        let button_y = CLIENT_HEIGHT - 40;
+        self.button(
+            "Save",
+            BS_DEFPUSHBUTTON as u32,
+            IDOK.0,
+            INNER_RIGHT - 2 * 80 - 8,
+            button_y,
+            80,
         );
-        let selected = (!settings.random).then_some(form.current_pet.as_str());
-        fill_pets(pet, &form.pets, selected);
-        let push = BS_PUSHBUTTON as u32;
-        self.button("Open pets folder", push, ID_OPEN_FOLDER, 150, 48, 112);
-        self.button("Reload pets", push, ID_RELOAD, 268, 48, 76);
-
-        self.label("Jump height (0 = off)", 16, 92, 130);
-        let jump_text = (settings.jump_height.round() as u32).to_string();
-        let jump = self.number(ID_JUMP, &jump_text, 150, 92, 70);
-        let jump_mode = self.control(
-            w!("COMBOBOX"),
-            "",
-            WS_TABSTOP | WINDOW_STYLE(CBS_DROPDOWNLIST as u32),
-            WINDOW_EX_STYLE(0),
-            ID_JUMP_MODE,
-            (228, 92, 116, 120),
+        self.button(
+            "Cancel",
+            BS_PUSHBUTTON as u32,
+            IDCANCEL.0,
+            INNER_RIGHT - 80,
+            button_y,
+            80,
         );
-        fill_jump_modes(jump_mode, settings.jump_mode);
-        let double_jump = self.checkbox(
-            "Double jump (click in mid-air)",
-            ID_DOUBLE_JUMP,
-            settings.double_jump,
-            (16, 122, 186),
-        );
-        let bounce = self.checkbox(
-            "Bounce when thrown",
-            ID_BOUNCE,
-            settings.bounce,
-            (210, 122, 134),
-        );
-
-        self.label("Turn chance every", 16, 162, 130);
-        let turn_min = self.number(
-            ID_TURN_MIN,
-            &settings.turn_min_secs.to_string(),
-            150,
-            162,
-            60,
-        );
-        self.label("to", 218, 162, 20);
-        let turn_max = self.number(
-            ID_TURN_MAX,
-            &settings.turn_max_secs.to_string(),
-            242,
-            162,
-            60,
-        );
-        self.label("seconds", 308, 162, 50);
-
-        let start = self.add_monitor_section(form);
-
-        let auto_update = self.checkbox(
-            "Check for updates",
-            ID_AUTO_UPDATE,
-            settings.auto_update,
-            (16, 444, 130),
-        );
-        let update_hours = self.number(
-            ID_UPDATE_HOURS,
-            &settings.update_hours.to_string(),
-            150,
-            444,
-            60,
-        );
-        self.label("hours between checks", 218, 444, 130);
-
-        let version = format!("Version {}", crate::updater::CURRENT_VERSION);
-        self.label(&version, 16, 482, 130);
-        self.button("Check now", push, ID_CHECK_NOW, 150, 482, 90);
-        self.button("GitHub page", push, ID_GITHUB, 246, 482, 98);
-
-        self.button("Save", BS_DEFPUSHBUTTON as u32, IDOK.0, 190, 528, 74);
-        self.button("Cancel", push, IDCANCEL.0, 270, 528, 74);
 
         Controls {
             pet,
@@ -496,6 +730,14 @@ impl Builder {
             bounce,
             turn_min,
             turn_max,
+            fall,
+            climb,
+            turn_chance,
+            throw,
+            gravity,
+            base_jump,
+            autostart,
+            click_through,
             auto_update,
             update_hours,
             start,
@@ -668,6 +910,9 @@ fn read_form() -> Option<(HWND, Result<Settings, String>, SaveHandler)> {
             window_text(s.turn_max),
             window_text(s.update_hours),
         );
+        let (fall, climb) = (window_text(s.fall), window_text(s.climb));
+        let (turn_chance, throw) = (window_text(s.turn_chance), window_text(s.throw));
+        let (gravity, base_jump) = (window_text(s.gravity), window_text(s.base_jump));
         let monitors = monitor_map::choices();
         let settings = s.base.with_form(&FormInput {
             pet,
@@ -678,6 +923,14 @@ fn read_form() -> Option<(HWND, Result<Settings, String>, SaveHandler)> {
             bounce: is_checked(s.bounce),
             turn_min_secs: &turn_min,
             turn_max_secs: &turn_max,
+            turn_chance: &turn_chance,
+            throw_strength: &throw,
+            gravity: &gravity,
+            base_jump_chance: &base_jump,
+            fall_chance: &fall,
+            climb_chance: &climb,
+            start_with_windows: is_checked(s.autostart),
+            click_through: is_checked(s.click_through),
             auto_update: is_checked(s.auto_update),
             update_hours: &hours,
             monitors: &monitors,

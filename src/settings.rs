@@ -15,6 +15,15 @@ pub const SETTINGS_FILE: &str = "settings.toml";
 /// Allowed seconds between random turn rolls.
 const TURN_RANGE: std::ops::RangeInclusive<u64> = 1..=3600;
 
+/// Allowed throw strengths, in percent of the cursor's speed.
+const THROW_RANGE: std::ops::RangeInclusive<u32> = 10..=200;
+
+/// Allowed gravity, in percent of normal.
+const GRAVITY_RANGE: std::ops::RangeInclusive<u32> = 25..=400;
+
+/// Allowed turn, fall and climb chances, in percent.
+const CHANCE_RANGE: std::ops::RangeInclusive<u32> = 0..=100;
+
 /// Allowed hours between update checks (one hour to one week).
 const UPDATE_RANGE: std::ops::RangeInclusive<u64> = 1..=168;
 
@@ -66,6 +75,23 @@ pub struct Settings {
     /// Seconds between chances for a random turn: a random value in this range.
     pub turn_min_secs: u64,
     pub turn_max_secs: u64,
+    /// Percent chance of turning around at each random roll.
+    pub turn_chance: u32,
+    /// Share of the cursor's speed a thrown pet leaves with, in percent.
+    pub throw_strength: u32,
+    /// Gravity for jumps, throws and falls, in percent of normal.
+    pub gravity: u32,
+    /// Percent chance of a base jump at each wall or crossing.
+    pub base_jump_chance: u32,
+    /// Percent chance of falling to a lower monitor at each edge that has one below.
+    pub fall_chance: u32,
+    /// Percent chance of climbing at each wall that has a higher floor above.
+    pub climb_chance: u32,
+    /// Start this EXE when the user signs in to Windows.
+    pub start_with_windows: bool,
+    /// The pet ignores the mouse; clicks go to whatever is behind it. Its menu is then on a
+    /// notification-area icon.
+    pub click_through: bool,
     /// Check GitHub for new 2.x versions.
     pub auto_update: bool,
     /// Hours between automatic update checks.
@@ -84,12 +110,20 @@ impl Default for Settings {
         Self {
             pet: None,
             random: false,
-            jump_height: 20.0,
-            jump_mode: JumpMode::Static,
+            jump_height: 150.0,
+            jump_mode: JumpMode::Dynamic,
             double_jump: true,
             bounce: true,
             turn_min_secs: 10,
             turn_max_secs: 30,
+            turn_chance: 50,
+            throw_strength: 70,
+            gravity: 100,
+            base_jump_chance: 5,
+            fall_chance: 10,
+            climb_chance: 25,
+            start_with_windows: false,
+            click_through: false,
             auto_update: true,
             update_hours: 4,
             skipped_version: None,
@@ -112,6 +146,14 @@ pub struct FormInput<'a> {
     pub bounce: bool,
     pub turn_min_secs: &'a str,
     pub turn_max_secs: &'a str,
+    pub turn_chance: &'a str,
+    pub throw_strength: &'a str,
+    pub gravity: &'a str,
+    pub base_jump_chance: &'a str,
+    pub fall_chance: &'a str,
+    pub climb_chance: &'a str,
+    pub start_with_windows: bool,
+    pub click_through: bool,
     pub auto_update: bool,
     pub update_hours: &'a str,
     /// Each connected monitor, and whether the pet may use it.
@@ -190,6 +232,20 @@ impl Settings {
             return Err(turn_error());
         }
 
+        let percent = |text: &str, what: &str, range: &std::ops::RangeInclusive<u32>| {
+            text.trim()
+                .parse()
+                .ok()
+                .filter(|v| range.contains(v))
+                .ok_or_else(|| range_error(what, range))
+        };
+        let turn_chance = percent(form.turn_chance, "Turn chance", &CHANCE_RANGE)?;
+        let throw_strength = percent(form.throw_strength, "Throw strength", &THROW_RANGE)?;
+        let gravity = percent(form.gravity, "Gravity", &GRAVITY_RANGE)?;
+        let base_jump_chance = percent(form.base_jump_chance, "Base jump chance", &CHANCE_RANGE)?;
+        let fall_chance = percent(form.fall_chance, "Fall chance", &CHANCE_RANGE)?;
+        let climb_chance = percent(form.climb_chance, "Climb chance", &CHANCE_RANGE)?;
+
         let update_error = || range_error("Hours between update checks", &UPDATE_RANGE);
         let update_hours: u64 = form
             .update_hours
@@ -232,6 +288,14 @@ impl Settings {
             bounce: form.bounce,
             turn_min_secs: turn_min,
             turn_max_secs: turn_max,
+            turn_chance,
+            throw_strength,
+            gravity,
+            base_jump_chance,
+            fall_chance,
+            climb_chance,
+            start_with_windows: form.start_with_windows,
+            click_through: form.click_through,
             auto_update: form.auto_update,
             update_hours,
             skipped_version: self.skipped_version.clone(),
@@ -266,6 +330,60 @@ impl Settings {
             self.turn_min_secs = defaults.turn_min_secs;
             self.turn_max_secs = defaults.turn_max_secs;
         }
+        if !CHANCE_RANGE.contains(&self.turn_chance) {
+            fixes.push(format!(
+                "turn_chance must be between {} and {}; using {}",
+                CHANCE_RANGE.start(),
+                CHANCE_RANGE.end(),
+                defaults.turn_chance
+            ));
+            self.turn_chance = defaults.turn_chance;
+        }
+        if !THROW_RANGE.contains(&self.throw_strength) {
+            fixes.push(format!(
+                "throw_strength must be between {} and {}; using {}",
+                THROW_RANGE.start(),
+                THROW_RANGE.end(),
+                defaults.throw_strength
+            ));
+            self.throw_strength = defaults.throw_strength;
+        }
+        if !GRAVITY_RANGE.contains(&self.gravity) {
+            fixes.push(format!(
+                "gravity must be between {} and {}; using {}",
+                GRAVITY_RANGE.start(),
+                GRAVITY_RANGE.end(),
+                defaults.gravity
+            ));
+            self.gravity = defaults.gravity;
+        }
+        if !CHANCE_RANGE.contains(&self.base_jump_chance) {
+            fixes.push(format!(
+                "base_jump_chance must be between {} and {}; using {}",
+                CHANCE_RANGE.start(),
+                CHANCE_RANGE.end(),
+                defaults.base_jump_chance
+            ));
+            self.base_jump_chance = defaults.base_jump_chance;
+        }
+        if !CHANCE_RANGE.contains(&self.fall_chance) {
+            fixes.push(format!(
+                "fall_chance must be between {} and {}; using {}",
+                CHANCE_RANGE.start(),
+                CHANCE_RANGE.end(),
+                defaults.fall_chance
+            ));
+            self.fall_chance = defaults.fall_chance;
+        }
+        if !CHANCE_RANGE.contains(&self.climb_chance) {
+            fixes.push(format!(
+                "climb_chance must be between {} and {}; using {}",
+                CHANCE_RANGE.start(),
+                CHANCE_RANGE.end(),
+                defaults.climb_chance
+            ));
+            self.climb_chance = defaults.climb_chance;
+        }
         if !UPDATE_RANGE.contains(&self.update_hours) {
             fixes.push(format!(
                 "update_hours must be between {} and {}; using {}",
@@ -279,6 +397,10 @@ impl Settings {
     }
 
     /// The file text, with a comment for each setting.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one file template, with a comment for each setting"
+    )]
     fn to_text(&self) -> String {
         let quoted = |value: &str| toml::Value::String(value.to_string()).to_string();
         let pet = match &self.pet {
@@ -340,6 +462,35 @@ bounce = {bounce}
 turn_min_secs = {turn_min_secs}
 turn_max_secs = {turn_max_secs}
 
+# Percent chance of turning around at each of those chances (0 to 100). 0 never turns.
+turn_chance = {turn_chance}
+
+# How hard a flick throws the pet: percent of the cursor's speed it leaves with (10 to 200).
+throw_strength = {throw_strength}
+
+# Gravity for jumps, throws and falls, in percent of normal (25 to 400).
+# Lower is floatier, higher drops faster. Jump height stays the same.
+gravity = {gravity}
+
+# Base jump: at a wall or a crossing to another monitor, the pet may climb part way up the
+# edge and leap off. Percent chance each time (0 to 100). 0 turns base jumps off.
+base_jump_chance = {base_jump_chance}
+
+# At the edge of a floor with a lower monitor below or beyond it, the pet may fall down.
+# Percent chance each time it reaches such an edge (0 to 100). 0 turns falling off.
+fall_chance = {fall_chance}
+
+# At a wall with a higher floor above, the pet may climb up.
+# Percent chance each time it reaches such a wall (0 to 100). 0 turns climbing off.
+climb_chance = {climb_chance}
+
+# Start the pet when you sign in to Windows: true or false.
+start_with_windows = {start_with_windows}
+
+# The pet ignores the mouse, so clicks go to whatever is behind it: true or false.
+# Its menu is then on an icon in the notification area, next to the clock.
+click_through = {click_through}
+
 # Check GitHub for new versions: true or false. You are asked before anything installs.
 auto_update = {auto_update}
 
@@ -367,6 +518,14 @@ start = \"{start}\"
             bounce = self.bounce,
             turn_min_secs = self.turn_min_secs,
             turn_max_secs = self.turn_max_secs,
+            turn_chance = self.turn_chance,
+            throw_strength = self.throw_strength,
+            gravity = self.gravity,
+            base_jump_chance = self.base_jump_chance,
+            fall_chance = self.fall_chance,
+            climb_chance = self.climb_chance,
+            start_with_windows = self.start_with_windows,
+            click_through = self.click_through,
             auto_update = self.auto_update,
             update_hours = self.update_hours,
         )
@@ -404,6 +563,14 @@ mod tests {
             bounce: false,
             turn_min_secs: min,
             turn_max_secs: max,
+            turn_chance: "50",
+            throw_strength: "70",
+            gravity: "100",
+            base_jump_chance: "5",
+            fall_chance: "10",
+            climb_chance: "25",
+            start_with_windows: true,
+            click_through: true,
             auto_update: true,
             update_hours: hours,
             monitors: &[],
@@ -433,6 +600,14 @@ mod tests {
             bounce: false,
             turn_min_secs: 2,
             turn_max_secs: 4,
+            turn_chance: 0,
+            throw_strength: 150,
+            gravity: 60,
+            base_jump_chance: 30,
+            fall_chance: 0,
+            climb_chance: 100,
+            start_with_windows: true,
+            click_through: true,
             auto_update: false,
             update_hours: 12,
             skipped_version: Some("2.3.0".into()),
@@ -474,8 +649,12 @@ mod tests {
         assert_eq!(settings.pet.as_deref(), Some("duck"));
         assert!(settings.auto_update);
         assert_eq!(settings.update_hours, 4);
-        assert_eq!(settings.jump_mode, JumpMode::Static);
+        assert_eq!(settings.jump_mode, JumpMode::Dynamic);
         assert!(settings.double_jump);
+        assert_eq!((settings.fall_chance, settings.climb_chance), (10, 25));
+        assert_eq!((settings.turn_chance, settings.throw_strength), (50, 70));
+        assert_eq!((settings.gravity, settings.base_jump_chance), (100, 5));
+        assert!(!settings.start_with_windows && !settings.click_through);
     }
 
     #[test]
@@ -498,6 +677,14 @@ mod tests {
             "bounce",
             "turn_min_secs",
             "turn_max_secs",
+            "turn_chance",
+            "throw_strength",
+            "gravity",
+            "base_jump_chance",
+            "fall_chance",
+            "climb_chance",
+            "start_with_windows",
+            "click_through",
             "auto_update",
             "update_hours",
             "skipped_version",
@@ -516,14 +703,18 @@ mod tests {
     #[test]
     fn out_of_range_values_fall_back() {
         let settings: Settings = toml::from_str(
-            "jump_height = -5.0\nturn_min_secs = 40\nturn_max_secs = 10\nupdate_hours = 0\n",
+            "jump_height = -5.0\nturn_min_secs = 40\nturn_max_secs = 10\nupdate_hours = 0\nfall_chance = 101\nclimb_chance = 500\nturn_chance = 101\nthrow_strength = 5\ngravity = 1000\nbase_jump_chance = 200\n",
         )
         .unwrap();
         let (repaired, fixes) = settings.validated();
-        assert_eq!(fixes.len(), 3);
+        assert_eq!(fixes.len(), 9);
+        assert_eq!(repaired.base_jump_chance, 5);
+        assert_eq!(repaired.gravity, 100);
+        assert_eq!((repaired.turn_chance, repaired.throw_strength), (50, 70));
+        assert_eq!((repaired.fall_chance, repaired.climb_chance), (10, 25));
         let high: Settings = toml::from_str("jump_height = 100000.0\n").unwrap();
         assert!(high.validated().1.is_empty(), "no upper limit");
-        assert!((repaired.jump_height - 20.0).abs() < f32::EPSILON);
+        assert!((repaired.jump_height - 150.0).abs() < f32::EPSILON);
         assert_eq!((repaired.turn_min_secs, repaired.turn_max_secs), (10, 30));
         assert_eq!(repaired.update_hours, 4);
     }
@@ -563,6 +754,37 @@ mod tests {
         assert!(base.with_form(&form("20", "10", "abc", "4")).is_err());
         assert!(base.with_form(&form("20", "10", "30", "0")).is_err());
         assert!(base.with_form(&form("20", "10", "30", "169")).is_err());
+
+        let chances = |fall: &'static str, climb: &'static str| FormInput {
+            fall_chance: fall,
+            climb_chance: climb,
+            ..form("20", "10", "30", "4")
+        };
+        let ok = base.with_form(&chances(" 0 ", "100")).unwrap();
+        assert_eq!((ok.fall_chance, ok.climb_chance), (0, 100));
+        assert!(base.with_form(&chances("101", "25")).is_err());
+        assert!(base.with_form(&chances("10", "-1")).is_err());
+        assert!(base.with_form(&chances("", "25")).is_err());
+
+        let other = |turn: &'static str, throw: &'static str| FormInput {
+            turn_chance: turn,
+            throw_strength: throw,
+            ..form("20", "10", "30", "4")
+        };
+        let ok = base.with_form(&other("0", "200")).unwrap();
+        assert_eq!((ok.turn_chance, ok.throw_strength), (0, 200));
+        assert!(ok.start_with_windows && ok.click_through);
+        assert!(base.with_form(&other("101", "70")).is_err());
+        assert!(base.with_form(&other("50", "9")).is_err());
+        assert!(base.with_form(&other("50", "201")).is_err());
+
+        let heavy = |gravity: &'static str| FormInput {
+            gravity,
+            ..form("20", "10", "30", "4")
+        };
+        assert_eq!(base.with_form(&heavy("400")).unwrap().gravity, 400);
+        assert!(base.with_form(&heavy("24")).is_err());
+        assert!(base.with_form(&heavy("401")).is_err());
     }
 
     #[test]

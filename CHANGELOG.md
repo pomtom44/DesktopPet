@@ -1,6 +1,39 @@
 # Changelog
 
-## 2.0.0 (in progress)
+## 2.1.0
+
+- Falling: at the edge of a floor with a lower monitor below or beside it, the pet may step
+  off and fall in an arc onto that monitor (10% chance each time, `fall_chance`). Edges are
+  walls, and the ends of a floor that passes over a lower monitor, like a bridge. It never
+  falls from the middle of a floor, and never onto a turned-off monitor.
+- Climbing: at a wall with a higher floor above or beyond it, the pet may climb straight up
+  and walk on from the top (25% chance each time, `climb_chance`). The walk animation is
+  turned on its side for the climb. Pets only climb up; falling is the way down.
+- Throws and jumps that come down onto a higher floor land there, and that monitor becomes
+  the pet's floor. Floors are one-way: the pet passes up through them. A jump at a wall
+  carries the pet onto a higher monitor beyond it when its feet clear that floor.
+- Fall chance and climb chance in Settings (0 turns either off).
+- Turn chance setting (`turn_chance`, default 50%; 0 never turns at random).
+- Throw strength setting (`throw_strength`, default 70% of the cursor's speed, 10 to 200).
+- Base jump (`base_jump_chance`, default 5%): at a wall or a crossing to another monitor,
+  the pet may climb a random height up the edge and leap off, falling back down in an arc.
+  From a wall it leaps away; from a crossing it leaps back or on across.
+- Gravity setting (`gravity`, percent of normal, 25 to 400) for jumps, throws and falls.
+  Jump height stays the same; lower gravity makes jumps and throws floatier.
+- Climbing to a higher floor across a gap between screens: the pet climbs out of sight off
+  the top of its screen, waits a second or two, then walks onto the higher floor from its
+  edge. The pet no longer gets stuck on a lower monitor whose top is below the floor beside it.
+- Start with Windows option (`start_with_windows`). Adds the EXE to the current user's
+  startup list; turning it off removes only an entry that starts this copy.
+- Click-through option (`click_through`, in the menu and Settings): the pet ignores the
+  mouse so clicks go to whatever is behind it. While on, an icon in the notification area
+  opens the pet's menu, so it can be turned off again.
+- New default jump: dynamic, up to 150 px (was static 20 px). Existing `settings.toml` files
+  keep their saved values.
+- Fix: a click no longer makes the pet jump before a drag starts. The jump now happens when
+  the button is released without dragging, and the pet holds still while the button is down.
+
+## 2.0.0
 
 - Rewrite in Rust. Replaces the Python and tkinter version (1.x, last release V9).
 - Transparent always-on-top pet window with per-pixel alpha (no more black color key).
