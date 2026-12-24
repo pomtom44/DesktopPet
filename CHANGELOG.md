@@ -1,6 +1,6 @@
 # Changelog
 
-## 2.1.0
+## 2.2.0
 
 - Fun extras, each with its own setting: dizzy after big falls (`dizzy`), squash and stretch
   (`squash`), petting by wiggling the mouse (`petting`), pets meeting each other
@@ -18,6 +18,11 @@
 - About / help window, from the right-click menu and Settings. It explains every setting,
   what the pet does on its own, and how to play with it: click to jump, double jump, drag
   and throw.
+- Build: `build.ps1` now leaves only `DesktopPet.exe` and `DesktopPet.exe.sha256` in `dist\`,
+  and deletes the cargo cache (`target\`) afterwards unless `-NoClean` is given.
+
+## 2.1.0
+
 - Falling: at the edge of a floor with a lower monitor below or beside it, the pet may step
   off and fall in an arc onto that monitor (10% chance each time, `fall_chance`). Edges are
   walls, and the ends of a floor that passes over a lower monitor, like a bridge. It never
