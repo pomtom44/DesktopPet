@@ -3,7 +3,7 @@
 //! Only one window exists at a time. The main message loop passes messages through
 //! [`handle_dialog_message`], so Tab, Enter and Esc work as in a normal dialog.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::rc::Rc;
 
@@ -83,6 +83,16 @@ const ID_AUTOSTART: i32 = 121;
 const ID_CLICK_THROUGH: i32 = 122;
 const ID_GRAVITY: i32 = 123;
 const ID_BASE_JUMP: i32 = 124;
+const ID_ABOUT: i32 = 125;
+const ID_HOLD_LAUNCH: i32 = 126;
+const ID_DIZZY: i32 = 127;
+const ID_SQUASH: i32 = 128;
+const ID_PETTING: i32 = 129;
+const ID_MEET_PETS: i32 = 130;
+const ID_CHASE_PETS: i32 = 131;
+const ID_TREATS: i32 = 132;
+const ID_CHASE_CURSOR: i32 = 133;
+const ID_SLEEP: i32 = 134;
 
 /// Start spot dropdown entries, in order.
 const START_SPOTS: [(StartSpot, &str); 2] = [
@@ -96,14 +106,17 @@ const JUMP_MODES: [(JumpMode, &str); 2] = [
     (JumpMode::Dynamic, "Random, up to this"),
 ];
 
-/// Layout at 96 DPI. Sections are labelled boxes stacked down the window. Inside them,
-/// fields sit on a two-column grid: label, number field, unit.
-const CLIENT_WIDTH: i32 = 440;
+/// Layout at 96 DPI. Sections are labelled boxes in two columns. Inside them, fields sit
+/// on a two-column grid: label, number field, unit. Positions are for the left column; the
+/// right column is the same shifted by `COLUMN_DX`.
+const COLUMN_W: i32 = 440;
+const COLUMN_DX: i32 = COLUMN_W - 12;
+const CLIENT_WIDTH: i32 = COLUMN_DX + COLUMN_W;
 const GROUP_X: i32 = 12;
-const GROUP_W: i32 = CLIENT_WIDTH - 2 * GROUP_X;
+const GROUP_W: i32 = COLUMN_W - 2 * GROUP_X;
 /// Left and right edges of the controls inside a box.
 const COL0: i32 = 24;
-const INNER_RIGHT: i32 = CLIENT_WIDTH - 24;
+const INNER_RIGHT: i32 = COLUMN_W - 24;
 const COL1: i32 = 232;
 const LABEL_W: i32 = 104;
 const FIELD_W: i32 = 52;
@@ -114,14 +127,29 @@ const BUTTON_W: i32 = 100;
 /// Distance between rows, and from a box's top edge to its first row.
 const ROW: i32 = 30;
 const GROUP_PAD_TOP: i32 = 22;
+const GAP: i32 = 6;
 const MAP_H: i32 = 120;
-/// Top of each box, and the client height.
+/// Heights of the boxes.
+const PET_H: i32 = GROUP_PAD_TOP + ROW + 38;
+const JUMP_H: i32 = GROUP_PAD_TOP + 3 * ROW + 34;
+const FUN_H: i32 = GROUP_PAD_TOP + 3 * ROW + 34;
+const MONITOR_H: i32 = GROUP_PAD_TOP + MAP_H + 30 + 38;
+const WANDER_H: i32 = GROUP_PAD_TOP + 2 * ROW + 34;
+const APP_H: i32 = GROUP_PAD_TOP + 2 * ROW + 36;
+/// Top of each box. Left column: pets, jumping, fun. Right column: monitors, wandering, app.
 const PET_TOP: i32 = 8;
-const JUMP_TOP: i32 = PET_TOP + GROUP_PAD_TOP + ROW + 38 + 6;
-const WANDER_TOP: i32 = JUMP_TOP + GROUP_PAD_TOP + 2 * ROW + 34 + 6;
-const MONITOR_TOP: i32 = WANDER_TOP + GROUP_PAD_TOP + 2 * ROW + 34 + 6;
-const APP_TOP: i32 = MONITOR_TOP + GROUP_PAD_TOP + MAP_H + 30 + 38 + 6;
-const CLIENT_HEIGHT: i32 = APP_TOP + GROUP_PAD_TOP + 2 * ROW + 36 + 48;
+const JUMP_TOP: i32 = PET_TOP + PET_H + GAP;
+const FUN_TOP: i32 = JUMP_TOP + JUMP_H + GAP;
+const MONITOR_TOP: i32 = 8;
+const WANDER_TOP: i32 = MONITOR_TOP + MONITOR_H + GAP;
+const APP_TOP: i32 = WANDER_TOP + WANDER_H + GAP;
+const LEFT_BOTTOM: i32 = FUN_TOP + FUN_H;
+const RIGHT_BOTTOM: i32 = APP_TOP + APP_H;
+const CLIENT_HEIGHT: i32 = if LEFT_BOTTOM > RIGHT_BOTTOM {
+    LEFT_BOTTOM
+} else {
+    RIGHT_BOTTOM
+} + 48;
 
 struct State {
     hwnd: HWND,
@@ -130,6 +158,15 @@ struct State {
     jump_mode: HWND,
     double_jump: HWND,
     bounce: HWND,
+    hold_launch: HWND,
+    dizzy: HWND,
+    squash: HWND,
+    petting: HWND,
+    meet_pets: HWND,
+    chase_pets: HWND,
+    treats: HWND,
+    chase_cursor: HWND,
+    sleep: HWND,
     turn_min: HWND,
     turn_max: HWND,
     fall: HWND,
@@ -155,6 +192,7 @@ struct State {
     on_check_now: ActionHandler,
     on_open_github: ActionHandler,
     on_identify: ActionHandler,
+    on_about: ActionHandler,
 }
 
 /// Handlers for the window's buttons.
@@ -165,6 +203,7 @@ pub struct Handlers {
     pub check_now: ActionHandler,
     pub open_github: ActionHandler,
     pub identify: ActionHandler,
+    pub about: ActionHandler,
 }
 
 thread_local! {
@@ -207,6 +246,15 @@ struct Controls {
     jump_mode: HWND,
     double_jump: HWND,
     bounce: HWND,
+    hold_launch: HWND,
+    dizzy: HWND,
+    squash: HWND,
+    petting: HWND,
+    meet_pets: HWND,
+    chase_pets: HWND,
+    treats: HWND,
+    chase_cursor: HWND,
+    sleep: HWND,
     turn_min: HWND,
     turn_max: HWND,
     fall: HWND,
@@ -261,6 +309,7 @@ fn create(form: &Form, handlers: Handlers) -> windows::core::Result<()> {
         instance,
         font: message_font(dpi),
         dpi,
+        dx: Cell::new(0),
     };
     let controls = builder.add_controls(form);
     place_window(hwnd, dpi);
@@ -273,6 +322,15 @@ fn create(form: &Form, handlers: Handlers) -> windows::core::Result<()> {
             jump_mode: controls.jump_mode,
             double_jump: controls.double_jump,
             bounce: controls.bounce,
+            hold_launch: controls.hold_launch,
+            dizzy: controls.dizzy,
+            squash: controls.squash,
+            petting: controls.petting,
+            meet_pets: controls.meet_pets,
+            chase_pets: controls.chase_pets,
+            treats: controls.treats,
+            chase_cursor: controls.chase_cursor,
+            sleep: controls.sleep,
             turn_min: controls.turn_min,
             turn_max: controls.turn_max,
             fall: controls.fall,
@@ -295,6 +353,7 @@ fn create(form: &Form, handlers: Handlers) -> windows::core::Result<()> {
             on_check_now: handlers.check_now,
             on_open_github: handlers.open_github,
             on_identify: handlers.identify,
+            on_about: handlers.about,
         });
     });
 
@@ -313,6 +372,8 @@ struct Builder {
     instance: HINSTANCE,
     font: HFONT,
     dpi: u32,
+    /// Shift added to every x: 0 for the left column, `COLUMN_DX` for the right.
+    dx: Cell<i32>,
 }
 
 impl Builder {
@@ -337,7 +398,7 @@ impl Builder {
                 class,
                 &HSTRING::from(text),
                 WS_CHILD | WS_VISIBLE | style,
-                self.scale(x),
+                self.scale(x + self.dx.get()),
                 self.scale(y),
                 self.scale(w),
                 self.scale(h),
@@ -462,13 +523,13 @@ impl Builder {
             row + ROW,
             half,
         );
-        self.group("Pets", (GROUP_X, top, GROUP_W, GROUP_PAD_TOP + ROW + 38));
+        self.group("Pets", (GROUP_X, top, GROUP_W, PET_H));
         pet
     }
 
-    /// Jump height and mode, double jump, bounce, throw strength and gravity.
-    /// Returns `[jump, jump_mode, double_jump, bounce, throw, gravity]`.
-    fn add_jump_section(&self, settings: &Settings, top: i32) -> [HWND; 6] {
+    /// Jump height and mode, double jump, bounce, throw strength, gravity and hold to launch.
+    /// Returns `[jump, jump_mode, double_jump, bounce, throw, gravity, hold_launch]`.
+    fn add_jump_section(&self, settings: &Settings, top: i32) -> [HWND; 7] {
         let row = top + GROUP_PAD_TOP;
         let jump_text = (settings.jump_height.round() as u32).to_string();
         let jump = self.field(0, row, "Jump (0 = off)", "px", ID_JUMP, &jump_text);
@@ -509,11 +570,22 @@ impl Builder {
             ID_GRAVITY,
             &settings.gravity.to_string(),
         );
-        self.group(
-            "Jumping and throwing",
-            (GROUP_X, top, GROUP_W, GROUP_PAD_TOP + 2 * ROW + 34),
+        let hold_launch = self.checkbox(
+            "Hold still to launch: shakes, then up to 5x the jump",
+            ID_HOLD_LAUNCH,
+            settings.hold_launch,
+            (COL0, row + 3 * ROW, INNER_RIGHT - COL0),
         );
-        [jump, jump_mode, double_jump, bounce, throw, gravity]
+        self.group("Jumping and throwing", (GROUP_X, top, GROUP_W, JUMP_H));
+        [
+            jump,
+            jump_mode,
+            double_jump,
+            bounce,
+            throw,
+            gravity,
+            hold_launch,
+        ]
     }
 
     /// Turn timing and the turn, base jump, fall and climb chances.
@@ -569,11 +641,81 @@ impl Builder {
             ID_CLIMB,
             &settings.climb_chance.to_string(),
         );
-        self.group(
-            "Wandering",
-            (GROUP_X, top, GROUP_W, GROUP_PAD_TOP + 2 * ROW + 34),
-        );
+        self.group("Wandering", (GROUP_X, top, GROUP_W, WANDER_H));
         [turn_min, turn_max, turn_chance, base_jump, fall, climb]
+    }
+
+    /// Dizzy, squash, petting, meeting and chasing pets, treats, chasing the mouse, sleep.
+    /// Returns `[dizzy, squash, petting, meet_pets, chase_pets, treats, chase_cursor, sleep]`.
+    fn add_fun_section(&self, settings: &Settings, top: i32) -> [HWND; 8] {
+        let row = top + GROUP_PAD_TOP;
+        let left = (COL0, COL1 - COL0 - 8);
+        let right = (COL1, INNER_RIGHT - COL1);
+        let dizzy = self.checkbox(
+            "Dizzy after big falls",
+            ID_DIZZY,
+            settings.dizzy,
+            (left.0, row, left.1),
+        );
+        let squash = self.checkbox(
+            "Squash and stretch",
+            ID_SQUASH,
+            settings.squash,
+            (right.0, row, right.1),
+        );
+        let petting = self.checkbox(
+            "Petting (wiggle the mouse)",
+            ID_PETTING,
+            settings.petting,
+            (left.0, row + ROW, left.1),
+        );
+        let meet_pets = self.checkbox(
+            "Pets meet each other",
+            ID_MEET_PETS,
+            settings.meet_pets,
+            (right.0, row + ROW, right.1),
+        );
+        let chase_cursor = self.field(
+            0,
+            row + 2 * ROW,
+            "Chase the mouse",
+            "%",
+            ID_CHASE_CURSOR,
+            &settings.chase_cursor_chance.to_string(),
+        );
+        let chase_pets = self.field(
+            1,
+            row + 2 * ROW,
+            "Chase pets",
+            "%",
+            ID_CHASE_PETS,
+            &settings.chase_pets_chance.to_string(),
+        );
+        let sleep = self.field(
+            0,
+            row + 3 * ROW,
+            "Sleep after",
+            "min",
+            ID_SLEEP,
+            &settings.sleep_minutes.to_string(),
+        );
+        let treats = self.checkbox(
+            "Treats in the menu",
+            ID_TREATS,
+            settings.treats,
+            (right.0, row + 3 * ROW, right.1),
+        );
+        self.group("Fun", (GROUP_X, top, GROUP_W, FUN_H));
+        [
+            dizzy,
+            squash,
+            petting,
+            meet_pets,
+            chase_pets,
+            treats,
+            chase_cursor,
+            sleep,
+        ]
     }
 
     /// The monitor picture, its detail line, the start spot and Identify.
@@ -633,7 +775,7 @@ impl Builder {
         );
         self.group(
             "Monitors the pet may use",
-            (GROUP_X, top, GROUP_W, row + 38 - top),
+            (GROUP_X, top, GROUP_W, MONITOR_H),
         );
         start
     }
@@ -679,7 +821,15 @@ impl Builder {
             BUTTON_W,
         );
         let version = format!("Version {}", crate::updater::CURRENT_VERSION);
-        self.label(&version, COL0, row + 2 * ROW, 200);
+        self.label(&version, COL0, row + 2 * ROW, 160);
+        self.button(
+            "About / help",
+            push,
+            ID_ABOUT,
+            button_x - BUTTON_W - 8,
+            row + 2 * ROW - 2,
+            BUTTON_W,
+        );
         self.button(
             "GitHub page",
             push,
@@ -688,7 +838,7 @@ impl Builder {
             row + 2 * ROW - 2,
             BUTTON_W,
         );
-        self.group("App", (GROUP_X, top, GROUP_W, GROUP_PAD_TOP + 2 * ROW + 36));
+        self.group("App", (GROUP_X, top, GROUP_W, APP_H));
         [autostart, click_through, auto_update, update_hours]
     }
 
@@ -696,11 +846,29 @@ impl Builder {
     fn add_controls(&self, form: &Form) -> Controls {
         let settings = &form.settings;
         let pet = self.add_pet_section(form, PET_TOP);
-        let [jump, jump_mode, double_jump, bounce, throw, gravity] =
-            self.add_jump_section(settings, JUMP_TOP);
+        let [
+            jump,
+            jump_mode,
+            double_jump,
+            bounce,
+            throw,
+            gravity,
+            hold_launch,
+        ] = self.add_jump_section(settings, JUMP_TOP);
+        let [
+            dizzy,
+            squash,
+            petting,
+            meet_pets,
+            chase_pets,
+            treats,
+            chase_cursor,
+            sleep,
+        ] = self.add_fun_section(settings, FUN_TOP);
+        self.dx.set(COLUMN_DX);
+        let start = self.add_monitor_section(form, MONITOR_TOP);
         let [turn_min, turn_max, turn_chance, base_jump, fall, climb] =
             self.add_wander_section(settings, WANDER_TOP);
-        let start = self.add_monitor_section(form, MONITOR_TOP);
         let [autostart, click_through, auto_update, update_hours] =
             self.add_app_section(settings, APP_TOP);
 
@@ -728,6 +896,15 @@ impl Builder {
             jump_mode,
             double_jump,
             bounce,
+            hold_launch,
+            dizzy,
+            squash,
+            petting,
+            meet_pets,
+            chase_pets,
+            treats,
+            chase_cursor,
+            sleep,
             turn_min,
             turn_max,
             fall,
@@ -747,16 +924,28 @@ impl Builder {
 
 /// Sizes the window for its DPI and centers it on the monitor under the cursor.
 fn place_window(hwnd: HWND, dpi: u32) {
+    center_window(hwnd, dpi, (CLIENT_WIDTH, CLIENT_HEIGHT), STYLE, EX_STYLE);
+}
+
+/// Gives a window a client area of `client` pixels at 96 DPI, scaled for `dpi`, and centers
+/// it on the monitor under the cursor.
+pub(crate) fn center_window(
+    hwnd: HWND,
+    dpi: u32,
+    (client_width, client_height): (i32, i32),
+    style: WINDOW_STYLE,
+    ex_style: WINDOW_EX_STYLE,
+) {
     let scale = |v: i32| v * dpi as i32 / 96;
     let mut rect = RECT {
         left: 0,
         top: 0,
-        right: scale(CLIENT_WIDTH),
-        bottom: scale(CLIENT_HEIGHT),
+        right: scale(client_width),
+        bottom: scale(client_height),
     };
     // SAFETY: plain Win32 queries and a move of our own window; pointers are to locals.
     unsafe {
-        let _ = AdjustWindowRectExForDpi(&raw mut rect, STYLE, false, EX_STYLE, dpi);
+        let _ = AdjustWindowRectExForDpi(&raw mut rect, style, false, ex_style, dpi);
         let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
         let mut cursor = POINT::default();
         let _ = GetCursorPos(&raw mut cursor);
@@ -770,7 +959,7 @@ fn place_window(hwnd: HWND, dpi: u32) {
         );
         let work = info.rcWork;
         let x = work.left + (work.right - work.left - width) / 2;
-        let y = work.top + (work.bottom - work.top - height) / 2;
+        let y = work.top + (work.bottom - work.top - height).max(0) / 2;
         let _ = SetWindowPos(hwnd, None, x, y, width, height, SWP_NOZORDER);
     }
 }
@@ -868,7 +1057,7 @@ fn reload() {
 }
 
 /// The font Windows uses for dialogs and message boxes, at this DPI.
-fn message_font(dpi: u32) -> HFONT {
+pub(crate) fn message_font(dpi: u32) -> HFONT {
     let mut metrics = NONCLIENTMETRICSW {
         cbSize: size_of::<NONCLIENTMETRICSW>() as u32,
         ..Default::default()
@@ -913,6 +1102,8 @@ fn read_form() -> Option<(HWND, Result<Settings, String>, SaveHandler)> {
         let (fall, climb) = (window_text(s.fall), window_text(s.climb));
         let (turn_chance, throw) = (window_text(s.turn_chance), window_text(s.throw));
         let (gravity, base_jump) = (window_text(s.gravity), window_text(s.base_jump));
+        let (chase_pets, chase_cursor) = (window_text(s.chase_pets), window_text(s.chase_cursor));
+        let sleep = window_text(s.sleep);
         let monitors = monitor_map::choices();
         let settings = s.base.with_form(&FormInput {
             pet,
@@ -921,6 +1112,7 @@ fn read_form() -> Option<(HWND, Result<Settings, String>, SaveHandler)> {
             jump_mode: selected_value(s.jump_mode, &JUMP_MODES),
             double_jump: is_checked(s.double_jump),
             bounce: is_checked(s.bounce),
+            hold_launch: is_checked(s.hold_launch),
             turn_min_secs: &turn_min,
             turn_max_secs: &turn_max,
             turn_chance: &turn_chance,
@@ -929,6 +1121,14 @@ fn read_form() -> Option<(HWND, Result<Settings, String>, SaveHandler)> {
             base_jump_chance: &base_jump,
             fall_chance: &fall,
             climb_chance: &climb,
+            dizzy: is_checked(s.dizzy),
+            squash: is_checked(s.squash),
+            petting: is_checked(s.petting),
+            meet_pets: is_checked(s.meet_pets),
+            chase_pets_chance: &chase_pets,
+            treats: is_checked(s.treats),
+            chase_cursor_chance: &chase_cursor,
+            sleep_minutes: &sleep,
             start_with_windows: is_checked(s.autostart),
             click_through: is_checked(s.click_through),
             auto_update: is_checked(s.auto_update),
@@ -979,11 +1179,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     }
                 }
                 ID_RELOAD => reload(),
-                ID_CHECK_NOW | ID_GITHUB | ID_IDENTIFY => {
+                ID_CHECK_NOW | ID_GITHUB | ID_IDENTIFY | ID_ABOUT => {
                     let action = STATE.with_borrow(|s| {
                         s.as_ref().map(|s| match id {
                             ID_CHECK_NOW => s.on_check_now.clone(),
                             ID_GITHUB => s.on_open_github.clone(),
+                            ID_ABOUT => s.on_about.clone(),
                             _ => s.on_identify.clone(),
                         })
                     });

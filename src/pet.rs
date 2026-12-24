@@ -50,6 +50,21 @@ const LEAP_RISE_SPEED: std::ops::RangeInclusive<f32> = 200.0..=600.0;
 /// lands fully on it.
 const LANDING_MARGIN: f32 = 2.0;
 
+/// A fall from at least this high, in pixels, leaves the pet dizzy (when turned on).
+const DIZZY_DROP: f32 = 400.0;
+/// How long dizziness lasts: this long after a fall of [`DIZZY_DROP`], one second more for
+/// each further 300 pixels, and never longer than the most.
+const DIZZY_MIN_SECS: f32 = 2.5;
+const DIZZY_MAX_SECS: f32 = 6.0;
+/// A dizzy pet walks at this share of its speed and staggers: it may turn every so often,
+/// in milliseconds.
+const DIZZY_SPEED: f32 = 0.35;
+const DIZZY_TURN_MS: std::ops::RangeInclusive<u64> = 300..=900;
+/// A pet walking to a target stops this close to it, in pixels.
+const TARGET_REACHED: f32 = 4.0;
+/// Least and most bounce speed off another pet's head, in pixels per second.
+const HEAD_BOUNCE: std::ops::RangeInclusive<f32> = 500.0..=1400.0;
+
 /// What the window shows: the pet walking one way, or climbing a wall on one side.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pose {
@@ -162,9 +177,24 @@ pub struct Behavior {
     /// Chance, from 0 to 1, of climbing each time the pet reaches a wall with a higher floor
     /// above.
     pub climb_chance: f32,
+    /// A big fall leaves the pet dizzy for a few seconds.
+    pub dizzy: bool,
+}
+
+/// Somewhere the pet walks to instead of wandering: a treat, the cursor or another pet.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Target {
+    /// Screen x the pet's center walks to.
+    pub x: f32,
+    /// Walking speed as a share of normal.
+    pub speed: f32,
 }
 
 /// Position and walking state. Positions are the window's top-left corner.
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent states of one pet"
+)]
 pub struct Pet {
     x: f32,
     y: i32,
@@ -188,6 +218,24 @@ pub struct Pet {
     paused: bool,
     climb: Option<Climb>,
     until_turn_check: Duration,
+    /// Time left being dizzy, and until its next stagger.
+    dizzy_left: Duration,
+    stagger_in: Duration,
+    /// Where the pet walks to, if anywhere.
+    target: Option<Target>,
+    /// The pet turned at a wall while walking to its target: it cannot get there.
+    target_blocked: bool,
+    /// Time left standing still: eating, being petted.
+    rest_left: Duration,
+    asleep: bool,
+    /// Highest lift since leaving the floor, for the height of the next landing.
+    peak_lift: f32,
+    /// The height of the last landing, until taken.
+    landing: Option<f32>,
+    /// The pet left the floor by jumping, until taken.
+    took_off: bool,
+    /// In a hop from [`Pet::leap`]: lands where it aimed, without bouncing or sliding.
+    hopping: bool,
     rng: fastrand::Rng,
 }
 
@@ -210,6 +258,16 @@ impl Pet {
             paused: false,
             climb: None,
             until_turn_check: Duration::ZERO,
+            dizzy_left: Duration::ZERO,
+            stagger_in: Duration::ZERO,
+            target: None,
+            target_blocked: false,
+            rest_left: Duration::ZERO,
+            asleep: false,
+            peak_lift: 0.0,
+            landing: None,
+            took_off: false,
+            hopping: false,
             rng,
         };
         pet.schedule_turn_check();
@@ -256,6 +314,110 @@ impl Pet {
         self.climb.is_some()
     }
 
+    /// In the air: jumping, falling or thrown.
+    pub fn is_airborne(&self) -> bool {
+        self.airborne
+    }
+
+    /// On the floor and walking normally: not held, climbing, thrown or in the air.
+    pub fn is_grounded(&self) -> bool {
+        !self.is_held() && !self.is_climbing() && !self.thrown && !self.airborne
+    }
+
+    /// Upward speed in pixels per second; negative while falling.
+    pub fn rise_speed(&self) -> f32 {
+        self.rise_speed
+    }
+
+    /// Seconds of dizziness left; 0 when not dizzy.
+    pub fn dizzy_secs(&self) -> f32 {
+        self.dizzy_left.as_secs_f32()
+    }
+
+    /// Walks towards `target` instead of wandering, or wanders again with `None`.
+    pub fn set_target(&mut self, target: Option<Target>) {
+        self.target = target;
+    }
+
+    /// Whether the pet gave up on its target because a wall was in the way. Clears it.
+    pub fn take_target_blocked(&mut self) -> bool {
+        std::mem::take(&mut self.target_blocked)
+    }
+
+    /// Stands still for `time`, then walks on.
+    pub fn rest(&mut self, time: Duration) {
+        self.rest_left = self.rest_left.max(time);
+    }
+
+    /// Lies down to sleep (`true`) or wakes up. A sleeping pet does not walk.
+    pub fn set_asleep(&mut self, asleep: bool) {
+        self.asleep = asleep;
+    }
+
+    pub fn is_asleep(&self) -> bool {
+        self.asleep
+    }
+
+    /// Standing still on the floor: resting, asleep, or at its target. Its animation stops.
+    pub fn is_still(&self) -> bool {
+        let at_target = self
+            .target
+            .is_some_and(|t| (t.x - self.center()).abs() <= TARGET_REACHED);
+        self.is_grounded() && (self.asleep || !self.rest_left.is_zero() || at_target)
+    }
+
+    /// The height fallen in the last landing, in pixels, if it landed since the last call.
+    pub fn take_landing(&mut self) -> Option<f32> {
+        self.landing.take()
+    }
+
+    /// Whether the pet jumped off the floor since the last call.
+    pub fn take_takeoff(&mut self) -> bool {
+        std::mem::take(&mut self.took_off)
+    }
+
+    /// Turns around on the spot.
+    pub fn turn_around(&mut self) {
+        if self.climb.is_none() {
+            self.facing = self.facing.flipped();
+        }
+    }
+
+    /// Leaps from the floor `height` pixels up and `distance` pixels the way it faces, as a
+    /// throw: used to hop over another pet. Works with jumping turned off.
+    pub fn leap(&mut self, height: f32, distance: f32) {
+        if !self.is_grounded() || height <= 0.0 {
+            return;
+        }
+        self.thrown = true;
+        let gravity = self.gravity();
+        self.rise_speed = (2.0 * gravity * height).sqrt();
+        let flight = 2.0 * self.rise_speed / gravity;
+        self.side_speed = self.facing.sign() * distance / flight;
+        self.airborne = true;
+        self.took_off = true;
+        self.hopping = true;
+    }
+
+    /// Bounces up off another pet's head while falling, pushed `push` pixels per second
+    /// sideways. Ignored unless falling.
+    pub fn bounce_off(&mut self, push: f32) {
+        if !self.airborne || self.rise_speed >= 0.0 || self.is_held() || self.is_climbing() {
+            return;
+        }
+        self.rise_speed = (-self.rise_speed * 0.8).clamp(*HEAD_BOUNCE.start(), *HEAD_BOUNCE.end());
+        self.side_speed = push;
+        self.hopping = false;
+        self.thrown = true;
+        if push != 0.0 {
+            self.facing = if push < 0.0 {
+                Facing::Left
+            } else {
+                Facing::Right
+            };
+        }
+    }
+
     /// The user picked the pet up. It stops walking and jumping until dropped.
     pub fn pick_up(&mut self) {
         self.climb = None;
@@ -267,6 +429,9 @@ impl Pet {
         self.airborne = false;
         self.thrown = false;
         self.side_speed = 0.0;
+        self.peak_lift = 0.0;
+        self.asleep = false;
+        self.hopping = false;
     }
 
     /// Moves the held pet so its window's top-left corner is at `(x, y)`.
@@ -343,7 +508,6 @@ impl Pet {
         }
     }
 
-    #[cfg(test)]
     pub fn facing(&self) -> Facing {
         self.facing
     }
@@ -412,7 +576,24 @@ impl Pet {
         };
         // The launch speed that rises exactly `height` above where the pet is now.
         self.rise_speed = (2.0 * self.gravity() * height).sqrt();
+        self.took_off = !self.airborne;
         self.airborne = true;
+    }
+
+    /// Launches straight up `multiplier` times the jump height, whatever the jump mode. Used
+    /// for a charged launch from the floor, so it is ignored in the air, while held or
+    /// climbing, and when jumping is turned off.
+    pub fn launch(&mut self, multiplier: f32) {
+        if self.is_held() || self.is_climbing() || self.airborne {
+            return;
+        }
+        let height = self.behavior.jump_height * multiplier;
+        if height <= 0.0 {
+            return;
+        }
+        self.rise_speed = (2.0 * self.gravity() * height).sqrt();
+        self.airborne = true;
+        self.took_off = true;
     }
 
     /// Advances the pet by `dt`. Returns `true` when the pet turned around at random
@@ -421,6 +602,7 @@ impl Pet {
         if self.is_held() {
             return false;
         }
+        self.dizzy_left = self.dizzy_left.saturating_sub(dt);
         if self.climb.is_some() {
             if !self.paused {
                 self.advance_climb(dt, layout);
@@ -430,9 +612,16 @@ impl Pet {
         let mut turned = false;
         if self.thrown {
             self.fly(dt, layout);
-        } else if !self.paused {
-            turned = self.random_turn(dt);
-            self.walk(dt, layout);
+        } else if !self.paused && !self.asleep {
+            if self.rest_left.is_zero() {
+                if self.target.is_none() {
+                    turned = self.random_turn(dt);
+                }
+                self.stagger(dt);
+                self.walk(dt, layout);
+            } else {
+                self.rest_left = self.rest_left.saturating_sub(dt);
+            }
         }
         self.advance_jump(dt, layout);
         if self.thrown && !self.airborne && self.side_speed == 0.0 {
@@ -534,6 +723,7 @@ impl Pet {
         let lift_before = self.lift;
         self.lift += self.rise_speed * dt - gravity * dt * dt / 2.0;
         self.rise_speed -= gravity * dt;
+        self.peak_lift = self.peak_lift.max(self.lift);
         if self.rise_speed < 0.0
             && let Some(index) = self.monitor
             && let Some(monitor) = layout.get(index)
@@ -551,8 +741,13 @@ impl Pet {
         }
         if self.lift <= 0.0 {
             self.lift = 0.0;
+            self.landed();
             let impact = -self.rise_speed;
-            if self.thrown && self.behavior.bounce && impact > MIN_BOUNCE_SPEED {
+            if std::mem::take(&mut self.hopping) {
+                self.side_speed = 0.0;
+                self.rise_speed = 0.0;
+                self.airborne = false;
+            } else if self.thrown && self.behavior.bounce && impact > MIN_BOUNCE_SPEED {
                 self.rise_speed = impact * FLOOR_BOUNCE;
             } else {
                 self.rise_speed = 0.0;
@@ -621,14 +816,32 @@ impl Pet {
             return;
         };
         let grounded = !self.airborne;
+        let dizzy = !self.dizzy_left.is_zero();
+        let mut speed = self.body.speed;
+        if let Some(target) = self.target {
+            let ahead = target.x - self.center();
+            if ahead.abs() <= TARGET_REACHED {
+                return;
+            }
+            self.facing = if ahead < 0.0 {
+                Facing::Left
+            } else {
+                Facing::Right
+            };
+            // Never walks past it.
+            speed = (speed * target.speed).min(ahead.abs() / dt.as_secs_f32().max(1e-3));
+        }
+        if dizzy {
+            speed *= DIZZY_SPEED;
+        }
         let before_x = self.x;
         let before_below = self.monitor_below(layout);
 
-        self.x += self.facing.sign() * self.body.speed * dt.as_secs_f32();
+        self.x += self.facing.sign() * speed * dt.as_secs_f32();
 
         // The ends of a stretch of floor over a lower monitor, like a bridge: one roll each
-        // time the pet walks onto or off it.
-        if grounded {
+        // time the pet walks onto or off it. A dizzy pet does not risk it.
+        if grounded && !dizzy {
             let after_below = self.monitor_below(layout);
             if after_below != before_below {
                 if let Some(below) = before_below {
@@ -667,7 +880,7 @@ impl Pet {
                     (Edge::Left, left_neighbor, before_x > line && self.x <= line)
                 }
             };
-            if neighbor.is_some() && reached && self.try_base_jump(edge, true, layout) {
+            if !dizzy && neighbor.is_some() && reached && self.try_base_jump(edge, true, layout) {
                 return;
             }
         }
@@ -703,10 +916,43 @@ impl Pet {
             return;
         }
         self.x = wall_x;
-        if grounded && self.at_wall(edge, layout) {
+        if grounded && !dizzy && self.at_wall(edge, layout) {
             return;
         }
         self.facing = self.facing.flipped();
+        if self.target.take().is_some() {
+            self.target_blocked = true;
+        }
+    }
+
+    /// Lands on a floor: notes the height fallen, and makes the pet dizzy after a big fall.
+    fn landed(&mut self) {
+        let drop = std::mem::take(&mut self.peak_lift);
+        if drop <= 0.0 {
+            return;
+        }
+        self.landing = Some(drop);
+        if self.behavior.dizzy && drop >= DIZZY_DROP {
+            let secs = (DIZZY_MIN_SECS + (drop - DIZZY_DROP) / 300.0).min(DIZZY_MAX_SECS);
+            self.dizzy_left = self.dizzy_left.max(Duration::from_secs_f32(secs));
+            self.stagger_in = Duration::ZERO;
+        }
+    }
+
+    /// A dizzy pet staggers: every so often it may lurch round the other way.
+    fn stagger(&mut self, dt: Duration) {
+        if self.dizzy_left.is_zero() || self.target.is_some() {
+            return;
+        }
+        match self.stagger_in.checked_sub(dt) {
+            Some(left) if !left.is_zero() => self.stagger_in = left,
+            _ => {
+                self.stagger_in = Duration::from_millis(self.rng.u64(DIZZY_TURN_MS));
+                if self.rng.bool() {
+                    self.facing = self.facing.flipped();
+                }
+            }
+        }
     }
 
     /// A jumping pet at a wall whose feet are above a higher floor beyond it carries on onto
@@ -1037,6 +1283,7 @@ mod tests {
         gravity: 1.0,
         fall_chance: 0.0,
         climb_chance: 0.0,
+        dizzy: false,
     };
 
     const BODY: Body = Body {
@@ -1246,6 +1493,147 @@ mod tests {
         assert!((19..=20).contains(&highest), "peak {highest}");
         assert_eq!(pet.y(), ground, "back on the floor");
         assert!(!pet.airborne);
+    }
+
+    /// Runs `pet` on the four-monitor layout in 10 ms steps without random turns.
+    fn tick_for(pet: &mut Pet, secs: f32) {
+        let layout = four_monitor_layout();
+        for _ in 0..(secs * 100.0) as u32 {
+            pet.until_turn_check = Duration::from_secs(60);
+            pet.update(Duration::from_millis(10), &layout);
+        }
+    }
+
+    #[test]
+    fn big_fall_makes_the_pet_dizzy_and_slow() {
+        let mut calm = pet();
+        let mut pet = pet();
+        pet.behavior.dizzy = true;
+        pet.behavior.jump_height = 500.0;
+        pet.launch(1.0);
+        tick_for(&mut pet, 1.5);
+        assert!(pet.dizzy_secs() > 1.0, "dizzy after a 500 px fall");
+        assert!(pet.take_landing().is_some_and(|h| h > 450.0));
+
+        calm.behavior.dizzy = true;
+        calm.behavior.jump_height = 100.0;
+        calm.launch(1.0);
+        tick_for(&mut calm, 1.0);
+        assert!(calm.dizzy_secs() <= 0.0, "a small hop is fine");
+    }
+
+    #[test]
+    fn dizziness_needs_the_setting() {
+        let mut pet = pet();
+        pet.behavior.jump_height = 500.0;
+        pet.launch(1.0);
+        tick_for(&mut pet, 1.5);
+        assert!(pet.dizzy_secs() <= 0.0);
+    }
+
+    #[test]
+    fn walks_to_a_target_and_stops_there() {
+        let mut pet = pet();
+        let goal = pet.center() + 100.0;
+        pet.set_target(Some(Target {
+            x: goal,
+            speed: 2.0,
+        }));
+        tick_for(&mut pet, 3.0);
+        assert!(
+            (pet.center() - goal).abs() <= TARGET_REACHED,
+            "at {}",
+            pet.center()
+        );
+        assert!(pet.is_still());
+        assert_eq!(pet.facing(), Facing::Right);
+    }
+
+    #[test]
+    fn a_wall_in_the_way_gives_up_the_target() {
+        let layout = four_monitor_layout();
+        // Near the left wall of the bottom monitor, which has no floor-level neighbour there.
+        let mut pet = pet_on(&layout, 0, 5.0, Facing::Left, 0.0, 0.0);
+        pet.set_target(Some(Target {
+            x: -10_000.0,
+            speed: 1.0,
+        }));
+        tick_for(&mut pet, 1.0);
+        assert!(pet.take_target_blocked());
+    }
+
+    #[test]
+    fn resting_and_sleeping_pets_stand_still() {
+        let mut pet = pet();
+        let x = pet.x();
+        pet.rest(Duration::from_secs(1));
+        tick_for(&mut pet, 0.5);
+        assert_eq!(pet.x(), x);
+        assert!(pet.is_still());
+        tick_for(&mut pet, 1.0);
+        assert_ne!(pet.x(), x, "walks on after resting");
+
+        let x = pet.x();
+        pet.set_asleep(true);
+        tick_for(&mut pet, 1.0);
+        assert_eq!(pet.x(), x);
+        assert!(pet.is_still());
+    }
+
+    #[test]
+    fn leap_carries_the_pet_the_distance() {
+        let mut pet = pet();
+        pet.body.speed = 0.0;
+        let start = pet.x();
+        pet.leap(100.0, 200.0);
+        assert!(pet.take_takeoff());
+        tick_for(&mut pet, 2.0);
+        let moved = start - pet.x();
+        assert!((180..=260).contains(&moved), "moved {moved}");
+        assert!(pet.is_grounded());
+    }
+
+    #[test]
+    fn bounces_off_a_head_only_while_falling() {
+        let mut pet = pet();
+        pet.bounce_off(100.0);
+        assert!(!pet.is_airborne(), "on the floor: nothing");
+        pet.launch(5.0);
+        tick_for(&mut pet, 0.3);
+        pet.rise_speed = -300.0;
+        pet.bounce_off(-200.0);
+        assert!(pet.rise_speed() >= 500.0);
+        assert_eq!(pet.facing(), Facing::Left);
+    }
+
+    #[test]
+    fn launch_rises_to_a_multiple_of_the_jump_height() {
+        let layout = four_monitor_layout();
+        let mut pet = pet();
+        pet.behavior.jump_mode = JumpMode::Dynamic;
+        let ground = pet.y();
+        pet.launch(3.0);
+        let mut highest = 0;
+        for _ in 0..400 {
+            pet.until_turn_check = Duration::from_secs(60);
+            pet.update(Duration::from_millis(5), &layout);
+            highest = highest.max(ground - pet.y());
+        }
+        assert!((58..=60).contains(&highest), "peak {highest}");
+        assert_eq!(pet.y(), ground, "back on the floor");
+    }
+
+    #[test]
+    fn launch_is_ignored_in_the_air_and_when_jumping_is_off() {
+        let mut pet = pet();
+        pet.behavior.jump_height = 0.0;
+        pet.launch(5.0);
+        assert!(!pet.is_airborne());
+        pet.behavior.jump_height = 20.0;
+        pet.jump();
+        let speed = pet.rise_speed;
+        pet.launch(5.0);
+        assert!((pet.rise_speed - speed).abs() < f32::EPSILON);
     }
 
     /// Runs a pet in place through the air in 5 ms steps, calling `click` before each step.

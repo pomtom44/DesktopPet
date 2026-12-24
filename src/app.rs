@@ -8,6 +8,7 @@ use windows::Win32::Foundation::HWND;
 use windows::core::Result;
 
 use crate::autostart;
+use crate::fun::{Fun, Scene};
 use crate::library::{self, DEFAULT_PET, LoadedPet, PetEntry};
 use crate::logfile;
 use crate::monitors::{Layout, Monitor, MonitorRef};
@@ -53,6 +54,58 @@ fn throw_velocity(samples: &VecDeque<(Instant, (i32, i32))>, scale: f32) -> (f32
     (v.0 * factor, v.1 * factor)
 }
 
+/// Holding the button on the pet this long without moving starts charging a launch.
+const CHARGE_START: Duration = Duration::from_secs(1);
+/// Held this long, the launch is fully charged.
+const CHARGE_FULL: Duration = Duration::from_secs(5);
+/// Held this long, the pet launches by itself at full charge without waiting for release.
+const AUTO_LAUNCH: Duration = Duration::from_secs(6);
+/// Shaking while charging, in pixels either way: at the start and when fully charged.
+const SHAKE_MIN: f32 = 1.0;
+const SHAKE_MAX: f32 = 6.0;
+
+/// How many times the jump height a launch held for `held` rises: 1 at [`CHARGE_START`],
+/// growing evenly to 5 at [`CHARGE_FULL`] and no further. `None` before the charge starts,
+/// so a shorter press is a normal jump.
+fn launch_multiplier(held: Duration) -> Option<f32> {
+    (held >= CHARGE_START).then(|| held.min(CHARGE_FULL).as_secs_f32())
+}
+
+/// How far the pet shakes while charging for `held`: nothing before [`CHARGE_START`], then
+/// slowly at first and faster towards [`CHARGE_FULL`].
+fn shake_amplitude(held: Duration) -> f32 {
+    let Some(into) = held.checked_sub(CHARGE_START) else {
+        return 0.0;
+    };
+    let span = CHARGE_FULL.saturating_sub(CHARGE_START).as_secs_f32();
+    let progress = (into.as_secs_f32() / span).min(1.0);
+    SHAKE_MIN + (SHAKE_MAX - SHAKE_MIN) * progress * progress
+}
+
+/// Command-line options. `--pet <folder>` shows that pet without saving it as the choice;
+/// `--new` starts on the primary monitor even when `start = "last"`. "Add another pet"
+/// starts a new copy with both.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Launch {
+    pet: Option<String>,
+    new: bool,
+}
+
+impl Launch {
+    fn from_args(args: impl IntoIterator<Item = String>) -> Self {
+        let mut launch = Self::default();
+        let mut args = args.into_iter();
+        while let Some(arg) = args.next() {
+            match arg.as_str() {
+                "--pet" => launch.pet = args.next(),
+                "--new" => launch.new = true,
+                _ => {}
+            }
+        }
+        launch
+    }
+}
+
 /// How often to push the window back above other topmost windows.
 const RAISE_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -95,6 +148,7 @@ fn behavior_of(settings: &Settings) -> Behavior {
         gravity: settings.gravity as f32 / 100.0,
         fall_chance: settings.fall_chance as f32 / 100.0,
         climb_chance: settings.climb_chance as f32 / 100.0,
+        dizzy: settings.dizzy,
     }
 }
 
@@ -117,6 +171,10 @@ struct Press {
     dragging: bool,
     /// Recent cursor positions while dragging, for the throw speed.
     trail: VecDeque<(Instant, (i32, i32))>,
+    /// When the button went down.
+    at: Instant,
+    /// The pet was on a floor at the press, so holding it still charges a launch.
+    chargeable: bool,
 }
 
 pub struct App {
@@ -134,6 +192,7 @@ pub struct App {
     last_tick: Instant,
     last_raise: Instant,
     press: Option<Press>,
+    fun: Fun,
 }
 
 impl App {
@@ -166,7 +225,14 @@ impl App {
         let settings = Settings::load(&settings_path);
         let saved = settings.pet.as_deref();
         let mut rng = fastrand::Rng::new();
-        let preferred = if settings.random {
+        let launch = Launch::from_args(std::env::args());
+        let asked = launch
+            .pet
+            .as_deref()
+            .and_then(|id| pets.iter().position(|p| p.id == id));
+        let preferred = if let Some(index) = asked {
+            index
+        } else if settings.random {
             rng.usize(..pets.len())
         } else {
             saved
@@ -180,7 +246,11 @@ impl App {
         let mut layout = Layout::query();
         layout.set_disabled(&settings.disabled_monitors);
         let mut pet = Pet::new(body_of(&loaded), behavior_of(&settings), &layout, rng);
+        // A second copy started by hand acts like "Add another pet": it starts on the primary
+        // monitor, not on top of the pet already at the last spot.
+        let another = launch.new || !window::other_pets(hwnd).is_empty();
         if settings.start == StartSpot::Last
+            && !another
             && let Some(spot) = &settings.last_spot
             && let Some(index) = layout.find(&spot.monitor)
         {
@@ -204,6 +274,7 @@ impl App {
             last_tick: now,
             last_raise: now,
             press: None,
+            fun: Fun::new(),
         };
         app.present()
             .map_err(|e| format!("Could not show the pet window: {e}"))?;
@@ -235,7 +306,8 @@ impl App {
     }
 
     /// Left button pressed on the pet at screen point `cursor`: the pet holds still, and
-    /// the press becomes a drag once the cursor moves. A click jumps on release.
+    /// the press becomes a drag once the cursor moves. A click jumps on release; holding
+    /// still for a second or more charges a launch.
     pub fn press(&mut self, cursor: (i32, i32)) {
         self.pet.set_paused(true);
         self.press = Some(Press {
@@ -243,7 +315,20 @@ impl App {
             grab: (cursor.0 - self.pet.x(), cursor.1 - self.pet.y()),
             dragging: false,
             trail: VecDeque::new(),
+            at: Instant::now(),
+            chargeable: !self.pet.is_airborne() && !self.pet.is_climbing(),
         });
+    }
+
+    /// How long the pet has been held still to charge a launch, or `None` when it is not
+    /// charging: dragged, pressed in the air, or charging turned off.
+    fn charge_time(&self) -> Option<Duration> {
+        let press = self.press.as_ref()?;
+        let charging = press.chargeable
+            && !press.dragging
+            && self.settings.hold_launch
+            && self.settings.jump_height > 0.0;
+        charging.then(|| press.at.elapsed())
     }
 
     /// The left button went down on the pet and is not released yet.
@@ -306,7 +391,12 @@ impl App {
             self.pet.throw(&self.layout, velocity);
             let _ = self.present();
         } else {
-            self.pet.jump();
+            let charged = press.chargeable && self.settings.hold_launch;
+            match launch_multiplier(press.at.elapsed()).filter(|_| charged) {
+                Some(multiplier) => self.pet.launch(multiplier),
+                None => self.pet.jump(),
+            }
+            let _ = self.present();
         }
         self.resume();
     }
@@ -493,12 +583,30 @@ impl App {
         let dt = now.duration_since(self.last_tick).min(MAX_STEP);
         self.last_tick = now;
 
-        let turned = self.pet.update(dt, &self.layout);
+        if self.charge_time().is_some_and(|held| held >= AUTO_LAUNCH) {
+            // Held too long: it goes on its own. The later release finds no press and
+            // does nothing.
+            self.press = None;
+            self.pet.set_paused(false);
+            self.pet.launch(CHARGE_FULL.as_secs_f32());
+        }
+        let size = self.pose_size();
+        let mut scene = Scene {
+            pet: &mut self.pet,
+            layout: &self.layout,
+            settings: &self.settings,
+            size,
+            hwnd: self.hwnd,
+            pressed: self.press.is_some(),
+        };
+        self.fun.before_update(&mut scene, now);
+        let turned = scene.pet.update(dt, &self.layout);
+        self.fun.after_update(&mut scene, now, dt);
         if turned && self.settings.random {
             self.switch_to_random_pet();
         }
-        // A held or pressed pet keeps still, frame and all.
-        if !self.pet.is_held() && self.press.is_none() {
+        // A held, pressed or resting pet keeps still, frame and all.
+        if !self.pet.is_held() && self.press.is_none() && !self.pet.is_still() {
             self.advance_frame(dt);
         }
         // A failed redraw is skipped; the next tick tries again.
@@ -507,6 +615,7 @@ impl App {
         if now.duration_since(self.last_raise) >= RAISE_INTERVAL {
             self.last_raise = now;
             window::raise(self.hwnd);
+            self.fun.raise_treats();
         }
     }
 
@@ -535,13 +644,51 @@ impl App {
         }
     }
 
+    /// A random nudge for this frame while a launch charges; nothing otherwise.
+    fn shake_offset(&self) -> (i32, i32) {
+        let Some(held) = self.charge_time() else {
+            return (0, 0);
+        };
+        let reach = shake_amplitude(held).round() as i32;
+        if reach == 0 {
+            return (0, 0);
+        }
+        (
+            fastrand::i32(-reach..=reach),
+            fastrand::i32(-reach / 2..=reach / 2),
+        )
+    }
+
+    /// The pet window's size in the current pose: climbing turns the pet on its side.
+    fn pose_size(&self) -> (i32, i32) {
+        let (w, h) = (
+            self.sprite.animation.width() as i32,
+            self.sprite.animation.height() as i32,
+        );
+        if self.pet.is_climbing() {
+            (h, w)
+        } else {
+            (w, h)
+        }
+    }
+
+    /// Drops a treat onto the pet's floor for it to run to.
+    pub fn drop_treat(&mut self) {
+        self.fun.drop_treat(&self.pet, &self.layout);
+    }
+
     fn present(&self) -> Result<()> {
+        let mut look = self
+            .fun
+            .look(&self.pet, &self.settings, self.pose_size(), Instant::now());
+        let (dx, dy) = self.shake_offset();
+        look.offset = (look.offset.0 + dx, look.offset.1 + dy);
         self.sprite.surface.present(
             self.hwnd,
-            self.pet.x(),
-            self.pet.y(),
+            (self.pet.x(), self.pet.y()),
             self.pet.pose(),
             self.frame,
+            &look,
         )
     }
 }
@@ -566,6 +713,39 @@ fn load_first_working(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_launch_options() {
+        let args = ["DesktopPet.exe", "--new", "--pet", "goose", "--settings"].map(String::from);
+        assert_eq!(
+            Launch::from_args(args),
+            Launch {
+                pet: Some("goose".into()),
+                new: true
+            }
+        );
+        assert_eq!(Launch::from_args(["x".to_string()]), Launch::default());
+    }
+
+    #[test]
+    fn launch_grows_from_one_to_five_times_and_stops() {
+        assert_eq!(launch_multiplier(Duration::from_millis(999)), None);
+        assert_eq!(launch_multiplier(Duration::from_secs(1)), Some(1.0));
+        assert_eq!(launch_multiplier(Duration::from_millis(2500)), Some(2.5));
+        assert_eq!(launch_multiplier(Duration::from_secs(5)), Some(5.0));
+        assert_eq!(launch_multiplier(Duration::from_secs(9)), Some(5.0));
+    }
+
+    #[test]
+    fn shaking_starts_small_and_grows_slowly() {
+        assert!(shake_amplitude(Duration::from_millis(900)).abs() < f32::EPSILON);
+        let at = |ms| shake_amplitude(Duration::from_millis(ms));
+        assert!((at(1000) - SHAKE_MIN).abs() < f32::EPSILON);
+        assert!((at(5000) - SHAKE_MAX).abs() < f32::EPSILON);
+        assert!((at(8000) - SHAKE_MAX).abs() < f32::EPSILON);
+        // Slow at first: the first half of the charge adds less than the second half.
+        assert!(at(3000) - at(1000) < at(5000) - at(3000));
+    }
 
     fn trail(points: &[(u64, (i32, i32))]) -> VecDeque<(Instant, (i32, i32))> {
         let start = Instant::now();

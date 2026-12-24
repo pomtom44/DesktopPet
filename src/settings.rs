@@ -26,6 +26,8 @@ const CHANCE_RANGE: std::ops::RangeInclusive<u32> = 0..=100;
 
 /// Allowed hours between update checks (one hour to one week).
 const UPDATE_RANGE: std::ops::RangeInclusive<u64> = 1..=168;
+/// Minutes without mouse or keyboard use before the pet falls asleep. 0 never sleeps.
+const SLEEP_RANGE: std::ops::RangeInclusive<u64> = 0..=240;
 
 /// Where the pet appears when the app starts.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -72,6 +74,9 @@ pub struct Settings {
     pub double_jump: bool,
     /// A thrown or dropped pet bounces when it lands.
     pub bounce: bool,
+    /// Holding the button on the pet without moving charges a launch of up to five times
+    /// the jump height.
+    pub hold_launch: bool,
     /// Seconds between chances for a random turn: a random value in this range.
     pub turn_min_secs: u64,
     pub turn_max_secs: u64,
@@ -87,6 +92,24 @@ pub struct Settings {
     pub fall_chance: u32,
     /// Percent chance of climbing at each wall that has a higher floor above.
     pub climb_chance: u32,
+    /// A big fall or launch leaves the pet dizzy for a few seconds.
+    pub dizzy: bool,
+    /// The pet squashes when it lands and stretches when it jumps.
+    pub squash: bool,
+    /// Wiggling the cursor over the pet pets it: it stops and shows hearts.
+    pub petting: bool,
+    /// Pets from other running copies bump into each other, hop over each other and bounce
+    /// off each other.
+    pub meet_pets: bool,
+    /// Percent chance, every few seconds, of chasing another pet on the same floor.
+    pub chase_pets_chance: u32,
+    /// "Drop a treat" in the menu.
+    pub treats: bool,
+    /// Percent chance, every few seconds, of chasing the cursor when it is near the floor.
+    /// Also jumps at a cursor held just above its head. 0 turns both off.
+    pub chase_cursor_chance: u32,
+    /// Minutes without mouse or keyboard use before the pet falls asleep. 0 never sleeps.
+    pub sleep_minutes: u64,
     /// Start this EXE when the user signs in to Windows.
     pub start_with_windows: bool,
     /// The pet ignores the mouse; clicks go to whatever is behind it. Its menu is then on a
@@ -114,6 +137,7 @@ impl Default for Settings {
             jump_mode: JumpMode::Dynamic,
             double_jump: true,
             bounce: true,
+            hold_launch: true,
             turn_min_secs: 10,
             turn_max_secs: 30,
             turn_chance: 50,
@@ -122,6 +146,14 @@ impl Default for Settings {
             base_jump_chance: 5,
             fall_chance: 10,
             climb_chance: 25,
+            dizzy: true,
+            squash: true,
+            petting: true,
+            meet_pets: true,
+            chase_pets_chance: 10,
+            treats: true,
+            chase_cursor_chance: 20,
+            sleep_minutes: 5,
             start_with_windows: false,
             click_through: false,
             auto_update: true,
@@ -144,6 +176,7 @@ pub struct FormInput<'a> {
     pub jump_mode: JumpMode,
     pub double_jump: bool,
     pub bounce: bool,
+    pub hold_launch: bool,
     pub turn_min_secs: &'a str,
     pub turn_max_secs: &'a str,
     pub turn_chance: &'a str,
@@ -152,6 +185,14 @@ pub struct FormInput<'a> {
     pub base_jump_chance: &'a str,
     pub fall_chance: &'a str,
     pub climb_chance: &'a str,
+    pub dizzy: bool,
+    pub squash: bool,
+    pub petting: bool,
+    pub meet_pets: bool,
+    pub chase_pets_chance: &'a str,
+    pub treats: bool,
+    pub chase_cursor_chance: &'a str,
+    pub sleep_minutes: &'a str,
     pub start_with_windows: bool,
     pub click_through: bool,
     pub auto_update: bool,
@@ -202,6 +243,10 @@ impl Settings {
     /// Builds settings from the Settings window's fields, keeping values the window does
     /// not show from `self`. Numbers must be whole numbers within range; the error message
     /// says what to fix.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "checks every field of the form in turn"
+    )]
     pub fn with_form(&self, form: &FormInput) -> Result<Self, String> {
         let jump: u32 = form
             .jump_height
@@ -245,6 +290,16 @@ impl Settings {
         let base_jump_chance = percent(form.base_jump_chance, "Base jump chance", &CHANCE_RANGE)?;
         let fall_chance = percent(form.fall_chance, "Fall chance", &CHANCE_RANGE)?;
         let climb_chance = percent(form.climb_chance, "Climb chance", &CHANCE_RANGE)?;
+        let chase_pets_chance = percent(form.chase_pets_chance, "Chase pets", &CHANCE_RANGE)?;
+        let chase_cursor_chance =
+            percent(form.chase_cursor_chance, "Chase the mouse", &CHANCE_RANGE)?;
+        let sleep_minutes: u64 = form
+            .sleep_minutes
+            .trim()
+            .parse()
+            .ok()
+            .filter(|v| SLEEP_RANGE.contains(v))
+            .ok_or_else(|| range_error("Sleep after (minutes)", &SLEEP_RANGE))?;
 
         let update_error = || range_error("Hours between update checks", &UPDATE_RANGE);
         let update_hours: u64 = form
@@ -286,6 +341,7 @@ impl Settings {
             jump_mode: form.jump_mode,
             double_jump: form.double_jump,
             bounce: form.bounce,
+            hold_launch: form.hold_launch,
             turn_min_secs: turn_min,
             turn_max_secs: turn_max,
             turn_chance,
@@ -294,6 +350,14 @@ impl Settings {
             base_jump_chance,
             fall_chance,
             climb_chance,
+            dizzy: form.dizzy,
+            squash: form.squash,
+            petting: form.petting,
+            meet_pets: form.meet_pets,
+            chase_pets_chance,
+            treats: form.treats,
+            chase_cursor_chance,
+            sleep_minutes,
             start_with_windows: form.start_with_windows,
             click_through: form.click_through,
             auto_update: form.auto_update,
@@ -306,6 +370,7 @@ impl Settings {
     }
 
     /// Replaces out-of-range values with defaults. Returns what was changed.
+    #[allow(clippy::too_many_lines, reason = "checks every setting in turn")]
     fn validated(mut self) -> (Self, Vec<String>) {
         let defaults = Self::default();
         let mut fixes = Vec::new();
@@ -384,6 +449,36 @@ impl Settings {
             ));
             self.climb_chance = defaults.climb_chance;
         }
+        for (name, value, default) in [
+            (
+                "chase_pets_chance",
+                &mut self.chase_pets_chance,
+                defaults.chase_pets_chance,
+            ),
+            (
+                "chase_cursor_chance",
+                &mut self.chase_cursor_chance,
+                defaults.chase_cursor_chance,
+            ),
+        ] {
+            if !CHANCE_RANGE.contains(value) {
+                fixes.push(format!(
+                    "{name} must be between {} and {}; using {default}",
+                    CHANCE_RANGE.start(),
+                    CHANCE_RANGE.end()
+                ));
+                *value = default;
+            }
+        }
+        if !SLEEP_RANGE.contains(&self.sleep_minutes) {
+            fixes.push(format!(
+                "sleep_minutes must be between {} and {}; using {}",
+                SLEEP_RANGE.start(),
+                SLEEP_RANGE.end(),
+                defaults.sleep_minutes
+            ));
+            self.sleep_minutes = defaults.sleep_minutes;
+        }
         if !UPDATE_RANGE.contains(&self.update_hours) {
             fixes.push(format!(
                 "update_hours must be between {} and {}; using {}",
@@ -457,6 +552,11 @@ double_jump = {double_jump}
 # A thrown or dropped pet bounces when it lands: true or false.
 bounce = {bounce}
 
+# Hold the button on the pet without moving it: after a second it starts to shake, more
+# and more up to five seconds. Let go and it launches 1 to 5 times the jump height,
+# for how many seconds it was held. At 6 seconds it launches by itself: true or false.
+hold_launch = {hold_launch}
+
 # The pet may turn around at random. Seconds between chances,
 # picked at random between these two values.
 turn_min_secs = {turn_min_secs}
@@ -483,6 +583,37 @@ fall_chance = {fall_chance}
 # At a wall with a higher floor above, the pet may climb up.
 # Percent chance each time it reaches such a wall (0 to 100). 0 turns climbing off.
 climb_chance = {climb_chance}
+
+# A big fall, throw or launch leaves the pet dizzy for a few seconds: it staggers slowly
+# and wobbles. true or false.
+dizzy = {dizzy}
+
+# The pet squashes flat when it lands and stretches tall when it jumps: true or false.
+squash = {squash}
+
+# Wiggle the mouse back and forth over the pet to pet it. It stops and shows hearts.
+# true or false.
+petting = {petting}
+
+# Pets of other running copies notice each other: they bump and turn around, hop over each
+# other, and bounce off one dropped on top. true or false.
+meet_pets = {meet_pets}
+
+# Percent chance, every few seconds, that the pet chases another pet on the same floor
+# (0 to 100). 0 never chases.
+chase_pets_chance = {chase_pets_chance}
+
+# \"Drop a treat\" in the menu: a treat falls onto the floor and the pet runs to eat it.
+# true or false.
+treats = {treats}
+
+# Percent chance, every few seconds, that the pet chases the mouse pointer when it is near
+# the floor (0 to 100). It also jumps at a pointer held just above its head. 0 turns both off.
+chase_cursor_chance = {chase_cursor_chance}
+
+# Minutes without mouse or keyboard use before the pet lies down to sleep (0 to 240).
+# 0 never sleeps. It wakes when you use the mouse or keyboard.
+sleep_minutes = {sleep_minutes}
 
 # Start the pet when you sign in to Windows: true or false.
 start_with_windows = {start_with_windows}
@@ -516,6 +647,7 @@ start = \"{start}\"
             jump_mode = self.jump_mode.as_str(),
             double_jump = self.double_jump,
             bounce = self.bounce,
+            hold_launch = self.hold_launch,
             turn_min_secs = self.turn_min_secs,
             turn_max_secs = self.turn_max_secs,
             turn_chance = self.turn_chance,
@@ -524,6 +656,14 @@ start = \"{start}\"
             base_jump_chance = self.base_jump_chance,
             fall_chance = self.fall_chance,
             climb_chance = self.climb_chance,
+            dizzy = self.dizzy,
+            squash = self.squash,
+            petting = self.petting,
+            meet_pets = self.meet_pets,
+            chase_pets_chance = self.chase_pets_chance,
+            treats = self.treats,
+            chase_cursor_chance = self.chase_cursor_chance,
+            sleep_minutes = self.sleep_minutes,
             start_with_windows = self.start_with_windows,
             click_through = self.click_through,
             auto_update = self.auto_update,
@@ -561,6 +701,7 @@ mod tests {
             jump_mode: JumpMode::Dynamic,
             double_jump: false,
             bounce: false,
+            hold_launch: false,
             turn_min_secs: min,
             turn_max_secs: max,
             turn_chance: "50",
@@ -569,6 +710,14 @@ mod tests {
             base_jump_chance: "5",
             fall_chance: "10",
             climb_chance: "25",
+            dizzy: false,
+            squash: false,
+            petting: false,
+            meet_pets: false,
+            chase_pets_chance: "0",
+            treats: false,
+            chase_cursor_chance: "40",
+            sleep_minutes: "0",
             start_with_windows: true,
             click_through: true,
             auto_update: true,
@@ -598,6 +747,7 @@ mod tests {
             jump_mode: JumpMode::Dynamic,
             double_jump: false,
             bounce: false,
+            hold_launch: false,
             turn_min_secs: 2,
             turn_max_secs: 4,
             turn_chance: 0,
@@ -606,6 +756,14 @@ mod tests {
             base_jump_chance: 30,
             fall_chance: 0,
             climb_chance: 100,
+            dizzy: false,
+            squash: false,
+            petting: false,
+            meet_pets: false,
+            chase_pets_chance: 70,
+            treats: false,
+            chase_cursor_chance: 0,
+            sleep_minutes: 30,
             start_with_windows: true,
             click_through: true,
             auto_update: false,
@@ -675,6 +833,7 @@ mod tests {
             "jump_mode",
             "double_jump",
             "bounce",
+            "hold_launch",
             "turn_min_secs",
             "turn_max_secs",
             "turn_chance",
@@ -683,6 +842,14 @@ mod tests {
             "base_jump_chance",
             "fall_chance",
             "climb_chance",
+            "dizzy",
+            "squash",
+            "petting",
+            "meet_pets",
+            "chase_pets_chance",
+            "treats",
+            "chase_cursor_chance",
+            "sleep_minutes",
             "start_with_windows",
             "click_through",
             "auto_update",

@@ -16,6 +16,10 @@ Version 2 is a rewrite in Rust. It replaces the Python version (V1 to V9).
 - Turns sometimes at random (every 10–30 s by default, 50% chance).
 - Left-click the pet to make it jump. Static mode always jumps the set height; dynamic mode
   picks a random height, from a tenth of the set height up to all of it. No upper limit.
+- Hold to launch: hold the button on the pet without moving. After a second it starts to
+  shake, harder and harder up to five seconds. Let go and it launches straight up: 1 times the
+  full jump height after 1 second, growing to 5 times at 5 seconds. At 6 seconds it launches by
+  itself without waiting. Turn off with `hold_launch`.
 - Double jump: click the pet again in mid-air to jump higher from where it is. It always
   falls back down to the floor.
 - Drag the pet with the left mouse button and let go to drop it on any monitor it may use.
@@ -48,7 +52,21 @@ Version 2 is a rewrite in Rust. It replaces the Python version (V1 to V9).
   A turned-off monitor is a wall. At least one monitor stays on.
 - Random mode: changes to a random pet each time it turns around at random.
 - Follows display and taskbar changes while running.
-- Right-click menu: Random, pick a pet, Click-through, Settings..., Quit. When more than one copy of
+- Fun extras, each with a setting:
+  - Dizzy after a big fall, throw or launch: wobbles and staggers slowly for a few seconds.
+  - Squash and stretch: squashes on landing, stretches on take-off.
+  - Petting: wiggle the mouse over the pet and it stops and shows hearts.
+  - Pets meet each other: they bump and turn, hop over each other, bounce off a pet dropped on
+    their head, and sometimes chase each other.
+  - Treats: "Drop a treat" in the menu drops a cookie on the floor; the pet runs to eat it.
+  - Chase the mouse: sometimes chases a pointer near the floor, and jumps at one held just
+    above its head.
+  - Sleep: lies down with floating "Z"s after a few idle minutes; wakes on any input.
+- Add another pet: menu item that starts another copy with a random or chosen pet. Running the
+  EXE again while a pet is running does the same: the new pet starts on the primary monitor.
+- About / help window (in the right-click menu and Settings): explains every setting and how
+  to play with the pet: click to jump, double jump, drag, throw.
+- Right-click menu: Random, pick a pet, Click-through, Settings..., About / help, Quit. When more than one copy of
   DesktopPet runs, **Quit all** closes every pet at once.
 - Settings window: pet (or Random), jump height and mode, double jump, bounce, turn timing,
   fall, climb and turn chances, throw strength, gravity, base jump chance, Start with Windows, click-through, monitors, start spot, update checks, Open pets folder, Reload pets, Identify, Check now,
@@ -70,9 +88,18 @@ You can also edit the file by hand while the app is closed.
 | `jump_mode` | `"dynamic"` | `"static"`: every jump is `jump_height`. `"dynamic"`: a random height, 10% to 100% of `jump_height` |
 | `double_jump` | `true` | Click in mid-air to jump again from the current height |
 | `bounce` | `true` | A thrown or dropped pet bounces when it lands |
+| `hold_launch` | `true` | Hold the pet still for 1 to 5 seconds to launch it 1 to 5 times the jump height |
 | `turn_min_secs`, `turn_max_secs` | `10`, `30` | Seconds between chances for a random turn |
 | `turn_chance` | `50` | Percent chance of turning at each random roll. 0 never turns at random |
 | `throw_strength` | `70` | Percent of the cursor's speed a thrown pet leaves with (10 to 200) |
+| `dizzy` | `true` | Wobble and stagger for a few seconds after a fall of about 400 px or more |
+| `squash` | `true` | Squash on landing, stretch on take-off |
+| `petting` | `true` | Wiggle the mouse over the pet to pet it |
+| `meet_pets` | `true` | Pets bump into, hop over and bounce off each other |
+| `chase_pets_chance` | `10` | Percent chance, every few seconds, of chasing another pet on the same floor |
+| `treats` | `true` | Show "Drop a treat" in the menu |
+| `chase_cursor_chance` | `20` | Percent chance, every few seconds, of chasing the mouse near the floor. 0 also stops jumping at it |
+| `sleep_minutes` | `5` | Idle minutes before the pet sleeps (0 to 240). 0 never sleeps |
 | `start_with_windows` | `false` | Start the pet when you sign in to Windows |
 | `click_through` | `false` | The pet ignores the mouse. Its menu is then on a notification-area icon |
 | `gravity` | `100` | Gravity for jumps, throws and falls, in percent of normal (25 to 400). Jump height stays the same |
@@ -134,9 +161,12 @@ All builds run locally.
 ```powershell
 .\build.ps1        # format check, clippy, tests, then release build
 .\build.ps1 -Fast  # release build only
+.\build.ps1 -NoClean  # keep the cargo cache (target\), so the next build is fast
 ```
 
-Output goes to `dist\`: `DesktopPet.exe` and `DesktopPet.exe.sha256`.
+Output goes to `dist\`: `DesktopPet.exe` and `DesktopPet.exe.sha256`. Anything else in `dist\`,
+such as the settings, log and pets left by running the EXE there, is removed by each build.
+Unless `-NoClean` is given, the cargo cache in `target\` (about 2 GB) is deleted afterwards too.
 The EXE is a single file. It needs no Python, .NET or VC++ Redistributable.
 
 For development:
@@ -188,6 +218,9 @@ src/library.rs      Pets folder: starter pets, pet.toml, loading
 src/logfile.rs      DesktopPet.log
 src/settings.rs     settings.toml: choices saved between launches
 src/settings_window.rs  Settings window
+src/about.rs        About / help window
+src/fun.rs          Squash, dizzy sway, petting, sleep, chases, other pets, treats
+src/art.rs          Hearts, sleep Zs and treats drawn in code
 src/tray.rs         Notification-area icon while click-through is on
 src/autostart.rs    Start with Windows (the current user's Run key)
 src/monitor_map.rs  Monitor picture in Settings

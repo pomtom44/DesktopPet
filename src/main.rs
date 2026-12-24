@@ -1,8 +1,11 @@
 // Release builds run without a console window; debug builds keep one for logs.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod about;
 mod app;
+mod art;
 mod autostart;
+mod fun;
 mod identify;
 mod library;
 mod logfile;
@@ -28,11 +31,12 @@ use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW,
     GetCursorPos, GetMessageW, GetSystemMetrics, HMENU, KillTimer, MB_ICONERROR, MB_ICONWARNING,
-    MB_OK, MESSAGEBOX_STYLE, MF_CHECKED, MF_SEPARATOR, MF_STRING, MSG, MessageBoxW, PostMessageW,
-    PostQuitMessage, SM_CXDRAG, SM_CYDRAG, SM_SWAPBUTTON, SW_SHOWNOACTIVATE, SW_SHOWNORMAL,
-    SetForegroundWindow, SetTimer, ShowWindow, TPM_BOTTOMALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-    TrackPopupMenu, TranslateMessage, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_ENDSESSION,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER,
+    MB_OK, MESSAGEBOX_STYLE, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, MessageBoxW,
+    PostMessageW, PostQuitMessage, SM_CXDRAG, SM_CYDRAG, SM_SWAPBUTTON, SW_SHOWNOACTIVATE,
+    SW_SHOWNORMAL, SetForegroundWindow, SetTimer, ShowWindow, TPM_BOTTOMALIGN, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE,
+    WM_ENDSESSION, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP, WM_SETTINGCHANGE,
+    WM_TIMER,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
@@ -51,7 +55,12 @@ const CMD_RANDOM: usize = 2;
 const CMD_SETTINGS: usize = 3;
 const CMD_QUIT_ALL: usize = 4;
 const CMD_CLICK_THROUGH: usize = 5;
+const CMD_ABOUT: usize = 6;
+const CMD_TREAT: usize = 7;
+const CMD_ADD_RANDOM: usize = 8;
 const CMD_PET_BASE: usize = 1000;
+/// "Add another pet" entries use `CMD_ADD_BASE + index`.
+const CMD_ADD_BASE: usize = 2000;
 
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
@@ -95,7 +104,7 @@ fn run() -> Result<(), String> {
     unsafe {
         let mut msg = MSG::default();
         while GetMessageW(&raw mut msg, None, 0, 0).as_bool() {
-            if settings_window::handle_dialog_message(&msg) {
+            if settings_window::handle_dialog_message(&msg) || about::handle_dialog_message(&msg) {
                 continue;
             }
             let _ = TranslateMessage(&raw const msg);
@@ -252,10 +261,18 @@ pub(crate) fn with_app<T>(f: impl FnOnce(&mut App) -> T) -> Option<T> {
 }
 
 /// Shows the right-click menu at the cursor and runs the chosen command.
+#[allow(
+    clippy::too_many_lines,
+    reason = "one menu, built and then handled in order"
+)]
 fn show_menu(hwnd: HWND) {
-    let Some(((names, current, random), click_through)) =
-        with_app(|app| (app.pet_names(), app.settings().click_through))
-    else {
+    let Some(((names, current, random), click_through, treats)) = with_app(|app| {
+        (
+            app.pet_names(),
+            app.settings().click_through,
+            app.settings().treats,
+        )
+    }) else {
         return;
     };
     let others = window::other_pets(hwnd).len();
@@ -281,6 +298,29 @@ fn show_menu(hwnd: HWND) {
             );
         }
         append(menu, MF_SEPARATOR, 0, &HSTRING::new());
+        if let Ok(add) = CreatePopupMenu() {
+            append(add, MF_STRING, CMD_ADD_RANDOM, &HSTRING::from("Random"));
+            append(add, MF_SEPARATOR, 0, &HSTRING::new());
+            for (index, name) in names.iter().enumerate() {
+                append(
+                    add,
+                    MF_STRING,
+                    CMD_ADD_BASE + index,
+                    &HSTRING::from(name.as_str()),
+                );
+            }
+            // The menu owns the submenu from here and destroys it with itself.
+            append(
+                menu,
+                MF_STRING | MF_POPUP,
+                add.0 as usize,
+                &HSTRING::from("Add another pet"),
+            );
+        }
+        if treats {
+            append(menu, MF_STRING, CMD_TREAT, &HSTRING::from("Drop a treat"));
+        }
+        append(menu, MF_SEPARATOR, 0, &HSTRING::new());
         append(
             menu,
             checked(click_through),
@@ -288,6 +328,7 @@ fn show_menu(hwnd: HWND) {
             &HSTRING::from("Click-through (ignore the mouse)"),
         );
         append(menu, MF_STRING, CMD_SETTINGS, &HSTRING::from("Settings..."));
+        append(menu, MF_STRING, CMD_ABOUT, &HSTRING::from("About / help"));
         append(menu, MF_SEPARATOR, 0, &HSTRING::new());
         append(menu, MF_STRING, CMD_QUIT, &HSTRING::from("Quit"));
         if others > 0 {
@@ -336,6 +377,12 @@ fn show_menu(hwnd: HWND) {
             }
         }
         CMD_SETTINGS => open_settings(hwnd),
+        CMD_ABOUT => open_about(),
+        CMD_TREAT => {
+            with_app(App::drop_treat);
+        }
+        CMD_ADD_RANDOM => add_pet(fastrand::usize(..names.len().max(1))),
+        command if command >= CMD_ADD_BASE => add_pet(command - CMD_ADD_BASE),
         CMD_CLICK_THROUGH => {
             let on = !click_through;
             with_app(|app| app.set_click_through(on));
@@ -412,7 +459,8 @@ fn open_settings(hwnd: HWND) {
             }),
             check_now: Rc::new(update_ui::check_now),
             identify: Rc::new(identify::show),
-            open_github: Rc::new(|| open_url(updater::REPOSITORY_URL)),
+            open_github: Rc::new(open_github),
+            about: Rc::new(open_about),
             reload: Rc::new(|| {
                 let Some((problems, (pets, _))) = with_app(|app| (app.reload(), app.pet_choices()))
                 else {
@@ -423,6 +471,33 @@ fn open_settings(hwnd: HWND) {
             }),
         },
     );
+}
+
+/// Starts another copy of the app showing the pet at `index` of the menu list.
+fn add_pet(index: usize) {
+    let Some(id) =
+        with_app(|app| app.pet_choices().0.get(index).map(|(id, _)| id.clone())).flatten()
+    else {
+        return;
+    };
+    let started = std::env::current_exe().and_then(|exe| {
+        std::process::Command::new(exe)
+            .args(["--new", "--pet", &id])
+            .spawn()
+    });
+    if let Err(e) = started {
+        let message = format!("Could not start another pet: {e}");
+        logfile::write(&message);
+        show_message(&message, MB_ICONWARNING);
+    }
+}
+
+fn open_about() {
+    about::open(open_github);
+}
+
+fn open_github() {
+    open_url(updater::REPOSITORY_URL);
 }
 
 fn open_url(url: &str) {

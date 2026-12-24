@@ -2,6 +2,22 @@
 
 ## 2.1.0
 
+- Fun extras, each with its own setting: dizzy after big falls (`dizzy`), squash and stretch
+  (`squash`), petting by wiggling the mouse (`petting`), pets meeting each other
+  (`meet_pets`: bump, hop over, bounce off heads), chasing other pets (`chase_pets_chance`),
+  treats from the menu (`treats`), chasing the mouse and jumping at it (`chase_cursor_chance`),
+  and sleeping when the computer is idle (`sleep_minutes`).
+- Add another pet: a menu item that starts another pet, random or chosen. Running the EXE
+  again while a pet is running now does the same: the new pet starts on the primary monitor
+  instead of on top of the first.
+- The Settings window has two columns, with a new Fun section.
+- Hold to launch (`hold_launch`, on by default): hold the button on the pet without moving.
+  After a second it starts to shake, harder and harder up to five seconds. Let go and it
+  launches straight up, 1 times the full jump height after 1 second up to 5 times at 5
+  seconds. It leaves faster the longer it was held. Held for 6 seconds, it launches by itself.
+- About / help window, from the right-click menu and Settings. It explains every setting,
+  what the pet does on its own, and how to play with it: click to jump, double jump, drag
+  and throw.
 - Falling: at the edge of a floor with a lower monitor below or beside it, the pet may step
   off and fall in an arc onto that monitor (10% chance each time, `fall_chance`). Edges are
   walls, and the ends of a floor that passes over a lower monitor, like a bridge. It never
